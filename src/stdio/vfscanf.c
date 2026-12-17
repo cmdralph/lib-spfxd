@@ -23,6 +23,7 @@
 #include <wchar.h>
 #include <wctype.h>
 #include "stdio_impl.h"
+#include "locale_impl.h"
 
 enum { L_NONE, L_HH, L_H, L_L, L_LL, L_J, L_Z, L_T, L_BIGL };
 
@@ -128,9 +129,11 @@ static int ci_eq(int c, char lower)
 	return (c | 32) == lower;
 }
 
-/* Collect a floating-point numeral. */
+/* Collect a floating-point numeral (with the LC_NUMERIC radix character,
+ * which is what strtod then expects). */
 static void collect_float(struct in *in, struct buf *b)
 {
+	const int dp = (unsigned char)__current_locale()->numeric->decimal_point[0];
 	int c = in_get(in);
 	if (c == '+' || c == '-') {
 		buf_put(b, (char)c);
@@ -163,7 +166,7 @@ static void collect_float(struct in *in, struct buf *b)
 		}
 	}
 	for (;; c = in_get(in)) {
-		if (c == '.' && !point) {
+		if (c == dp && !point) {
 			point = 1;
 		} else if (hex ? hexdig(c) : (unsigned)(c - '0') < 10) {
 			digits = 1;

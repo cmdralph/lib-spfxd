@@ -17,7 +17,7 @@ char *ecvt(double x, int n, int *dp, int *sign)
 	const char *p = tmp + *sign;
 	int j = 0;
 	for (; *p && *p != 'e'; p++)
-		if (*p != '.') buf[j++] = *p;
+		if (*p >= '0' && *p <= '9') buf[j++] = *p;   /* skip the radix character */
 	buf[j] = 0;
 	*dp = x == 0 ? 1 : atoi(p + 1) + 1;
 	return buf;
@@ -34,9 +34,9 @@ char *fcvt(double x, int n, int *dp, int *sign)
 	const char *p = tmp + *sign;
 	int j = 0, ip = 0, seen = 0;
 	/* skip leading zeros of the integer part, counting integer digits */
-	for (; *p == '0' && p[1] != '.' && p[1]; p++);
+	for (; *p == '0' && p[1] >= '0' && p[1] <= '9'; p++);
 	for (; *p; p++) {
-		if (*p == '.') { seen = 1; continue; }
+		if (*p < '0' || *p > '9') { seen = 1; continue; }
 		if (!seen) ip++;
 		buf[j++] = *p;
 	}

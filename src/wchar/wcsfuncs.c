@@ -73,18 +73,6 @@ int wcsncmp(const wchar_t *l, const wchar_t *r, size_t n)
 	return n ? (*l < *r ? -1 : *l > *r) : 0;
 }
 
-int wcscoll(const wchar_t *l, const wchar_t *r)
-{
-	return wcscmp(l, r);
-}
-
-size_t wcsxfrm(wchar_t *restrict d, const wchar_t *restrict s, size_t n)
-{
-	size_t l = wcslen(s);
-	if (l < n) wmemcpy(d, s, l + 1);
-	return l;
-}
-
 wchar_t *wcschrnul(const wchar_t *s, wchar_t c)
 {
 	while (*s && *s != c) s++;

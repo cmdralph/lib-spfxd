@@ -1,10 +1,16 @@
 /*
  * lib-spfxd — strftime / strftime_l / wcsftime.
  *
- * All POSIX conversions plus the common GNU ones (%k %l %P %s %+), the
- * E and O modifiers (accepted, no alternative representations in the C
- * locale), and the GNU padding flags: '_' (spaces), '-' (no padding),
- * '0' (zeros), '^' (upper case), '#' (swap case) and a field width.
+ * All POSIX conversions plus the common GNU ones (%k %l %P %s %+), and
+ * the GNU flags: '_' (pad with spaces), '-' (no padding), '0' (zeros),
+ * '^' (upper case), '#' (upper case for names, lower case for %p and %Z)
+ * and a field width.  Names and the %c %x %X %r formats come from
+ * LC_TIME.  The O modifier selects the stand-alone month names for %OB
+ * and %Ob (POSIX.1-2024; %B is the form used inside a date, which differs
+ * in e.g. Russian and Polish); otherwise the E and O modifiers are
+ * accepted and ignored, as no supported locale has eras or alternative
+ * digits.  Case conversion is by Unicode character (towupper/towlower of
+ * the LC_CTYPE locale) on the UTF-8 text of the locale's names.
  */
 #include <limits.h>
 #include <locale.h>
@@ -13,7 +19,9 @@
 #include <string.h>
 #include <time.h>
 #include <wchar.h>
+#include <wctype.h>
 #include "time_impl.h"
+#include "locale_impl.h"
 
 struct out {
 	char *s;
@@ -69,24 +77,75 @@ static void iso_week(const struct tm *tm, long *year, int *week)
 	*week = w;
 }
 
-static size_t fmt_core(struct out *o, const char *f, const struct tm *tm);
+static size_t fmt_core(struct out *o, const char *f, const struct tm *tm,
+	const struct __spfxd_locale *L);
 
-static void case_xform(char *s, size_t l, int upper, int swap)
+/* Decode one UTF-8 character at s (l bytes left); invalid bytes decode
+ * as themselves with length 1 and *cp = -1. */
+static size_t u8_dec(const unsigned char *s, size_t l, long *cp)
 {
-	for (size_t i = 0; i < l; i++) {
-		unsigned char c = (unsigned char)s[i];
-		if (upper) {
-			if (c - 'a' < 26u) s[i] = (char)(c & 0x5f);
-		} else if (swap) {
-			if (c - 'a' < 26u) s[i] = (char)(c & 0x5f);
-			else if (c - 'A' < 26u) s[i] = (char)(c | 0x20);
-		}
+	unsigned c = s[0], n = c < 0x80 ? 1 : c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 :
+		c >= 0xf0 && c < 0xf5 ? 4 : 0;
+	if (!n || n > l) goto bad;
+	unsigned long u = n == 1 ? c : c & (0x7f >> n);
+	for (unsigned k = 1; k < n; k++) {
+		if ((s[k] & 0xc0) != 0x80) goto bad;
+		u = u << 6 | (s[k] & 0x3f);
 	}
+	*cp = (long)u;
+	return n;
+bad:
+	*cp = -1;
+	return 1;
 }
 
-static size_t fmt_core(struct out *o, const char *f, const struct tm *tm)
+static size_t u8_enc(unsigned long u, char *out)
 {
-	char buf[64];
+	if (u < 0x80) { out[0] = (char)u; return 1; }
+	if (u < 0x800) { out[0] = (char)(0xc0 | u >> 6); out[1] = (char)(0x80 | (u & 0x3f)); return 2; }
+	if (u < 0x10000) {
+		out[0] = (char)(0xe0 | u >> 12);
+		out[1] = (char)(0x80 | (u >> 6 & 0x3f));
+		out[2] = (char)(0x80 | (u & 0x3f));
+		return 3;
+	}
+	out[0] = (char)(0xf0 | u >> 18);
+	out[1] = (char)(0x80 | (u >> 12 & 0x3f));
+	out[2] = (char)(0x80 | (u >> 6 & 0x3f));
+	out[3] = (char)(0x80 | (u & 0x3f));
+	return 4;
+}
+
+enum { CASE_KEEP, CASE_UPPER, CASE_LOWER };
+
+/* Case-convert l bytes of UTF-8 at in into out (room for 2*l bytes:
+ * no simple case mapping more than doubles a character's length). */
+static size_t case_xform(const char *in, size_t l, int mode, char *out, locale_t loc)
+{
+	size_t o = 0;
+	if (mode == CASE_KEEP) {
+		memcpy(out, in, l);
+		return l;
+	}
+	for (size_t i = 0; i < l;) {
+		long cp;
+		size_t n = u8_dec((const unsigned char *)in + i, l - i, &cp);
+		if (cp < 0) {
+			out[o++] = in[i];
+		} else {
+			wint_t m = mode == CASE_UPPER ? towupper_l((wint_t)cp, loc) : towlower_l((wint_t)cp, loc);
+			o += u8_enc(m, out + o);
+		}
+		i += n;
+	}
+	return o;
+}
+
+static size_t fmt_core(struct out *o, const char *f, const struct tm *tm,
+	const struct __spfxd_locale *L)
+{
+	const struct __spfxd_lc_time *T = L->time;
+	char buf[512], cbuf[1024];
 	for (; *f; f++) {
 		if (*f != '%') {
 			put(o, f, 1);
@@ -103,9 +162,9 @@ static size_t fmt_core(struct out *o, const char *f, const struct tm *tm)
 			else if (*f == '#') swap = 1;
 			else break;
 		}
-		int width = 0;
+		int width = 0, alt = 0;
 		while (*f - '0' < 10u) width = width * 10 + (*f++ - '0');
-		if (*f == 'E' || *f == 'O') f++;
+		if (*f == 'E' || *f == 'O') alt = *f++;
 
 		long num = 0;
 		int ndig = 0;          /* >0: numeric conversion with this default width */
@@ -116,22 +175,24 @@ static size_t fmt_core(struct out *o, const char *f, const struct tm *tm)
 
 		switch (*f) {
 		case 'a':
-			str = (unsigned)tm->tm_wday < 7 ? __weekday_names[tm->tm_wday] : "?";
-			sl = str[0] != '?' ? 3 : 1;
+			str = (unsigned)tm->tm_wday < 7 ? T->abday[tm->tm_wday] : "?";
+			sl = strlen(str);
 			break;
 		case 'A':
-			str = (unsigned)tm->tm_wday < 7 ? __weekday_names[tm->tm_wday] : "?";
+			str = (unsigned)tm->tm_wday < 7 ? T->day[tm->tm_wday] : "?";
 			sl = strlen(str);
 			break;
 		case 'b': case 'h':
-			str = (unsigned)tm->tm_mon < 12 ? __month_names[tm->tm_mon] : "?";
-			sl = str[0] != '?' ? 3 : 1;
-			break;
-		case 'B':
-			str = (unsigned)tm->tm_mon < 12 ? __month_names[tm->tm_mon] : "?";
+			str = (unsigned)tm->tm_mon < 12 ?
+				(alt == 'O' ? T->abaltmon : T->abmon)[tm->tm_mon] : "?";
 			sl = strlen(str);
 			break;
-		case 'c': sub = "%a %b %e %H:%M:%S %Y"; break;
+		case 'B':
+			str = (unsigned)tm->tm_mon < 12 ?
+				(alt == 'O' ? T->altmon : T->mon)[tm->tm_mon] : "?";
+			sl = strlen(str);
+			break;
+		case 'c': sub = T->d_t_fmt; break;
 		case 'C': {
 			long y = (long)tm->tm_year + 1900;
 			num = y >= 0 ? y / 100 : -((-y + 99) / 100);
@@ -160,13 +221,11 @@ static size_t fmt_core(struct out *o, const char *f, const struct tm *tm)
 		case 'M': num = tm->tm_min; ndig = 2; break;
 		case 'n': str = "\n"; sl = 1; break;
 		case 't': str = "\t"; sl = 1; break;
-		case 'p':
-			str = tm->tm_hour < 12 ? "AM" : "PM";
-			sl = 2;
-			if (swap) { swap = 0; str = tm->tm_hour < 12 ? "am" : "pm"; }
+		case 'p': case 'P':
+			str = T->am_pm[tm->tm_hour >= 12];
+			sl = strlen(str);
 			break;
-		case 'P': str = tm->tm_hour < 12 ? "am" : "pm"; sl = 2; break;
-		case 'r': sub = "%I:%M:%S %p"; break;
+		case 'r': sub = *T->t_fmt_ampm ? T->t_fmt_ampm : T->t_fmt; break;
 		case 'R': sub = "%H:%M"; break;
 		case 's': {
 			struct tm copy = *tm;
@@ -180,8 +239,8 @@ static size_t fmt_core(struct out *o, const char *f, const struct tm *tm)
 		case 'U': num = (tm->tm_yday + 7 - tm->tm_wday) / 7; ndig = 2; break;
 		case 'w': num = tm->tm_wday; ndig = 1; break;
 		case 'W': num = (tm->tm_yday + 7 - (tm->tm_wday + 6) % 7) / 7; ndig = 2; break;
-		case 'x': sub = "%m/%d/%y"; break;
-		case 'X': sub = "%H:%M:%S"; break;
+		case 'x': sub = T->d_fmt; break;
+		case 'X': sub = T->t_fmt; break;
 		case 'y': num = (((long)tm->tm_year + 1900) % 100 + 100) % 100; ndig = 2; break;
 		case 'Y': num = (long)tm->tm_year + 1900; ndig = 1; break;
 		case 'z': {
@@ -217,18 +276,25 @@ static size_t fmt_core(struct out *o, const char *f, const struct tm *tm)
 			continue;
 		}
 
+		/* '^' upper-cases; '#' upper-cases names and lower-cases %p and %Z
+		 * (glibc); %P is %p in lower case */
+		int cmode = upper ? CASE_UPPER : CASE_KEEP;
+		if (*f == 'P') cmode = CASE_LOWER;
+		if (swap) {
+			if (*f == 'p' || *f == 'Z') cmode = CASE_LOWER;
+			else if (strchr("aAbBh", *f)) cmode = CASE_UPPER;
+		}
 		if (sub) {
 			struct out tmp = { buf, sizeof buf, 0, 0 };
-			fmt_core(&tmp, sub, tm);
-			case_xform(buf, tmp.len, upper, swap);
-			put_padded(o, buf, tmp.len, width, pad && pad != '-' ? pad : ' ');
+			fmt_core(&tmp, sub, tm, L);
+			size_t l = case_xform(buf, tmp.len, cmode, cbuf, (locale_t)L);
+			put_padded(o, cbuf, l, width, pad && pad != '-' ? pad : ' ');
 			continue;
 		}
 		if (str) {
 			size_t l = sl < sizeof buf ? sl : sizeof buf;
-			memcpy(buf, str, l);
-			case_xform(buf, l, upper, swap);
-			put_padded(o, buf, l, pad == '-' ? 0 : width, pad == '0' ? '0' : ' ');
+			l = case_xform(str, l, cmode, cbuf, (locale_t)L);
+			put_padded(o, cbuf, l, pad == '-' ? 0 : width, pad == '0' ? '0' : ' ');
 			continue;
 		}
 		/* numeric */
@@ -257,19 +323,19 @@ static size_t fmt_core(struct out *o, const char *f, const struct tm *tm)
 	return o->len;
 }
 
-size_t strftime(char *restrict s, size_t n, const char *restrict f, const struct tm *restrict tm)
+size_t strftime_l(char *restrict s, size_t n, const char *restrict f, const struct tm *restrict tm, locale_t l)
 {
 	struct out o = { s, n, 0, 0 };
 	if (!n) return 0;
-	fmt_core(&o, f, tm);
+	fmt_core(&o, f, tm, __locale_arg(l));
 	if (o.overflow) return 0;
 	s[o.len] = 0;
 	return o.len;
 }
 
-size_t strftime_l(char *restrict s, size_t n, const char *restrict f, const struct tm *restrict tm, locale_t l)
+size_t strftime(char *restrict s, size_t n, const char *restrict f, const struct tm *restrict tm)
 {
-	return strftime(s, n, f, tm);
+	return strftime_l(s, n, f, tm, 0);
 }
 
 size_t wcsftime(wchar_t *restrict ws, size_t n, const wchar_t *restrict wf, const struct tm *restrict tm)

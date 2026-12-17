@@ -9,7 +9,8 @@
 # dynamic/     shared libraries and dlopen (dynamic mode only)
 # math/        libm accuracy oracle (requires python3 with mpmath)
 #
-# Logs and binaries go to tests/out/.
+# Logs and binaries go to tests/out/.  LIBDIR=<dir> OUT=<dir> test another
+# build of the library, e.g. one made with "make O=build-dev L=lib-dev".
 #
 # ARCH=aarch64 tests the AArch64 build (lib-aarch64/) from any host: the
 # programs run under qemu-aarch64 (RUN), and the oracle's reference
@@ -23,12 +24,13 @@ if [ -z "$ARCH" ]; then
 	ARCH=x86_64
 	[ "$HOSTARCH" = aarch64 ] && ARCH=aarch64
 fi
+# LIBDIR and OUT may be given to test another build (e.g. make L=lib-dev)
 if [ "$ARCH" = x86_64 ]; then
-	LIBDIR="$TOP/lib"
-	OUT="$TOP/tests/out"
+	LIBDIR=${LIBDIR:-"$TOP/lib"}
+	OUT=${OUT:-"$TOP/tests/out"}
 else
-	LIBDIR="$TOP/lib-$ARCH"
-	OUT="$TOP/tests/out-$ARCH"
+	LIBDIR=${LIBDIR:-"$TOP/lib-$ARCH"}
+	OUT=${OUT:-"$TOP/tests/out-$ARCH"}
 fi
 if [ "$HOSTARCH" = "$ARCH" ]; then
 	HOSTCC=${HOSTCC:-cc}

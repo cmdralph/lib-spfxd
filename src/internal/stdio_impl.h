@@ -141,6 +141,11 @@ extern hidden FILE __stdin_FILE, __stdout_FILE, __stderr_FILE;
 /* floating point conversion shared by printf, scanf, strtod, ecvt */
 hidden int __fmt_fp(FILE *, long double, int, int, unsigned, int);
 hidden long double __strtold_internal(const char *, char **, int prec);
+hidden long double __strtold_dp(const char *, char **, int prec, char dp);
 hidden long double __scan_float(FILE *, int prec, int *ok);
+
+/* digit grouping (src/stdio/grouping.c) */
+hidden int __group_boundary(const char *grouping, long k);
+hidden long __group_count(const char *grouping, long ndigits);
 
 #endif

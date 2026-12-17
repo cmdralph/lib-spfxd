@@ -6,6 +6,7 @@
  * rather than indexing out of bounds.
  */
 #include <ctype.h>
+#include "locale_impl.h"
 
 #undef isalnum
 #undef isalpha
@@ -37,8 +38,23 @@ int ispunct(int c)  { return has(c, __SPFXD_CT_PUNCT); }
 int isspace(int c)  { return c == ' ' || (unsigned)c - '\t' < 5; }
 int isupper(int c)  { return (unsigned)c - 'A' < 26; }
 int isxdigit(int c) { return has(c, __SPFXD_CT_XDIGIT); }
-int tolower(int c)  { return (unsigned)c - 'A' < 26 ? c | 32 : c; }
-int toupper(int c)  { return (unsigned)c - 'a' < 26 ? c & 0x5f : c; }
+/* In the Turkic locales the case pairs of i and I (U+0130, U+0131) are
+ * not single bytes, so toupper('i') and tolower('I') return them unchanged
+ * (towupper/towlower give the full pairs). */
+static int lower(int c, const struct __spfxd_locale *L)
+{
+	if ((unsigned)c - 'A' >= 26) return c;
+	return c == 'I' && L->turkic ? c : c | 32;
+}
+
+static int upper(int c, const struct __spfxd_locale *L)
+{
+	if ((unsigned)c - 'a' >= 26) return c;
+	return c == 'i' && L->turkic ? c : c & 0x5f;
+}
+
+int tolower(int c)  { return lower(c, __current_locale()); }
+int toupper(int c)  { return upper(c, __current_locale()); }
 int isascii(int c)  { return !(c & ~0x7f); }
 int toascii(int c)  { return c & 0x7f; }
 
@@ -54,5 +70,5 @@ int ispunct_l(int c, locale_t l)  { return ispunct(c); }
 int isspace_l(int c, locale_t l)  { return isspace(c); }
 int isupper_l(int c, locale_t l)  { return isupper(c); }
 int isxdigit_l(int c, locale_t l) { return isxdigit(c); }
-int tolower_l(int c, locale_t l)  { return tolower(c); }
-int toupper_l(int c, locale_t l)  { return toupper(c); }
+int tolower_l(int c, locale_t l)  { return lower(c, __locale_arg(l)); }
+int toupper_l(int c, locale_t l)  { return upper(c, __locale_arg(l)); }

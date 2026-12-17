@@ -30,6 +30,7 @@
 #include <string.h>
 #include <wchar.h>
 #include "stdio_impl.h"
+#include "locale_impl.h"
 
 
 enum { L_NONE, L_HH, L_H, L_L, L_LL, L_J, L_Z, L_T, L_BIGL };
@@ -204,12 +205,32 @@ static long fmt_integer(FILE *f, struct spec *sp, uintmax_t v)
 		break;
 	}
 
-	size_t nd = (size_t)(end - digits);
+	size_t nd = (size_t)(end - digits), rawnd = nd;
+	/* ' flag: LC_NUMERIC thousands separators in decimal conversions
+	 * (POSIX: %d %i %u; precision and padding zeros are not grouped) */
+	char gbuf[sizeof buf * 9];
+	if ((sp->fl & FL_GROUP) && (sp->conv == 'd' || sp->conv == 'i' || sp->conv == 'u')) {
+		const struct __spfxd_lc_numeric *num = __current_locale()->numeric;
+		size_t sl = strlen(num->thousands_sep);
+		if (sl && sl <= 8 && *num->grouping) {
+			size_t g = 0;
+			for (size_t i = 0; i < nd; i++) {
+				if (i && __group_boundary(num->grouping, (long)(nd - i))) {
+					memcpy(gbuf + g, num->thousands_sep, sl);
+					g += sl;
+				}
+				gbuf[g++] = digits[i];
+			}
+			digits = gbuf;
+			nd = g;
+			end = gbuf + g;
+		}
+	}
 	long zeros = 0;
 	if (sp->prec >= 0) {
 		sp->fl &= ~FL_ZERO;
 		if (v == 0 && sp->prec == 0) nd = 0, digits = end;
-		if ((long)nd < sp->prec) zeros = sp->prec - (long)nd;
+		if ((long)rawnd < sp->prec) zeros = sp->prec - (long)rawnd;
 	}
 	/* "#o" guarantees a leading zero */
 	if (sp->conv == 'o' && (sp->fl & FL_ALT) && zeros == 0 && (nd == 0 || digits[0] != '0'))
