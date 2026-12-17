@@ -272,7 +272,8 @@ int main(void)
 			"\"${x:-'}\"$(touch audit_regex.pwned)\"'}\"",
 			"${x:-${y:-$(touch audit_regex.pwned)}}",
 			"${x:-<(touch audit_regex.pwned)}",
-			"$'\\x60touch audit_regex.pwned\\x60'",
+			/* bash decodes $'...' there, POSIX does not */
+			"\"${x:-$'\\x60touch audit_regex.pwned\\x60'}\"",
 			"${x:=a}${x@P}",
 			"$((touch audit_regex.pwned) )",
 			/* the shell removes backslash-newline before parsing */
@@ -292,6 +293,10 @@ int main(void)
 		CHECK(access(mark, F_OK) == -1, "no command ran");
 		unlink(mark);
 		CHECK(!we("${x:-hi} $((1+2)) 'a$(b)' \"$((3*(1+1)))\"", WRDE_NOCMD, "hi,3,a$(b),6"), "NOCMD accepts");
+		/* POSIX.1-2024 $'...' is quoting: decoded to text, nothing runs */
+		CHECK(!we("$'\\x60touch audit_regex.pwned\\x60'", WRDE_NOCMD, "`touch audit_regex.pwned`"),
+		      "NOCMD accepts $'...' as quoted text");
+		CHECK(access(mark, F_OK) == -1, "no command ran for $'...'");
 		/* no process substitution in plain double quotes or arithmetic,
 		 * and '@' is ${name@op} only right after the name */
 		CHECK(!we("\"a<(b)\" \"x>(y)\" $((2<(2+1))) \"$((3>(2)))\"", WRDE_NOCMD, "a<(b),x>(y),1,1"),

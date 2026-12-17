@@ -160,6 +160,8 @@ int __libc_start_main(int (*main)(int, char **, char **), int argc, char **argv,
 #endif
 		__libc.initialized = 1;
 	}
+	__libc.argc = argc;
+	__libc.argv = argv;
 	/* Compiler barrier: stage 2 must observe the initialized runtime. */
 	__asm__ __volatile__ ("" ::: "memory");
 	return start_main_stage2(main, argc, argv, init, fini);

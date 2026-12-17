@@ -448,12 +448,20 @@ next such month on its first day).
 - **fnmatch/glob.** In UTF-8 locales patterns match characters, not
   bytes (`?`, bracket expressions, ranges, classes, `FNM_CASEFOLD`); an
   undecodable byte is one character that matches itself.
-- **wordexp.** Implements tilde, parameter and arithmetic expansion, field
-  splitting and globbing; command substitution runs `/bin/sh`.
-  `WRDE_NOCMD` rejects every spelling of command substitution the
-  scanner knows, including bash's (`$(`, backquotes, `<(`/`>(`, `$[`,
-  `$'…'`, `${name@op}`, backslash-newline continuations). See the
-  limitations table for what it cannot catch when `/bin/sh` is bash.
+- **wordexp.** Every expansion is done in process, following POSIX
+  (tilde, parameter expansion with all the POSIX `${...}` forms, signed
+  `long` arithmetic with every POSIX operator and assignment, field
+  splitting with the IFS white-space rules, pathname expansion with
+  `glob`, quote removal). A shell is used only to run the text of a
+  command substitution (`/bin/sh -c`); with `WRDE_NOCMD` the whole string
+  is parsed first and any command substitution, even one that would not
+  be expanded, gives `WRDE_CMDSUB`, so nothing is ever forked. Values are
+  never re-parsed: a variable named in `$((...))` must hold an integer
+  constant, so bash's recursive evaluation of values (`x='a[$(cmd)]'`)
+  cannot run anything. POSIX.1-2024 dollar-single-quotes (`$'…'`) are
+  decoded as quoting. `WRDE_NOCMD` also refuses bash's command-capable
+  spellings (`<(`, `$[`, `$'…'` inside `"${x:-…}"` or `$((…))`, `${x@P}`,
+  `${!x}`, …) in case the words later reach bash.
 
 ### Networking
 A stub resolver reads `/etc/resolv.conf` (search, ndots, timeout,
@@ -477,7 +485,7 @@ and dynamic:
 
 | Suite | What it checks |
 |---|---|
-| `tests/unit/*.c` (31 programs) | self-checking tests per subsystem: strings (including a fuzzer that covers every alignment, page-boundary cases with a `PROT_NONE` guard page, and multi-page operands), ctype, stdlib, stdio, scanf, malloc (hardening included), threads, mutex protocols (robust: owner death by thread exit, detached exit, process death, while others wait, inside `pthread_cond_wait`; priority inheritance; priority ceilings), signals, processes, file systems, time, locale, named locales (locale data, `printf`/`scanf`/`strtod` radix and grouping, `strftime`/`strptime` round trips in all 21 locales, `strfmon`, Turkish casing, collation orders of 19 word lists produced by ICU), setjmp, fenv, startup, stack protector, network, IPC; and nine `audit_*.c` programs with a regression check for every bug fixed after the bug-hunt audit (see below) |
+| `tests/unit/*.c` (32 programs) | self-checking tests per subsystem: strings (including a fuzzer that covers every alignment, page-boundary cases with a `PROT_NONE` guard page, and multi-page operands), ctype, stdlib, stdio, scanf, malloc (hardening included), threads, mutex protocols (robust: owner death by thread exit, detached exit, process death, while others wait, inside `pthread_cond_wait`; priority inheritance; priority ceilings), signals, processes, file systems, time, locale, named locales (locale data, `printf`/`scanf`/`strtod` radix and grouping, `strftime`/`strptime` round trips in all 21 locales, `strfmon`, Turkish casing, collation orders of 19 word lists produced by ICU), setjmp, fenv, startup, stack protector, network, IPC, wordexp; and nine `audit_*.c` programs with a regression check for every bug fixed after the bug-hunt audit (see below) |
 | baseline-CPU runs | the string tests again with `LIBSPFXD_CPU=baseline`, so the SSE2 paths stay covered on AVX2 machines |
 | `tests/oracle/*.c` (11 programs) | built with the host compiler and C library and with lib-spfxd; outputs must be **byte-identical**: printf, strtod (plus 400,000 generated inputs aimed at the fast paths), math special cases (errno and exception flags included), the exactly specified `long double` functions (`fmal`, `sqrtl`, `rintl`, `fmodl`, `remquol`, … on random bit patterns in all four rounding modes), time zones (20 zones, 1900–2100), regex, iconv, netdb, strfmon, wordexp |
 | `tests/dynamic/` | shared-library dependency chains, `dlopen`/`dlsym`/`dlclose`, dynamic TLS, constructors and destructors; built twice, with traditional TLS and with TLS descriptors, and an assembly check that the descriptor resolvers (static, dynamic fast path, dynamic first-access path) preserve every general and vector register they must |
@@ -751,7 +759,7 @@ documented error.
 | iconv | No multi-byte East Asian encodings (Shift_JIS, EUC-*, GB*, Big5): `iconv_open` fails with `EINVAL`. BOM-less UTF-16/32 input is read in host byte order. |
 | Mutexes | `PTHREAD_PRIO_PROTECT` raises the priority only of threads with a real-time policy (`SCHED_FIFO`/`SCHED_RR`); other policies have no static priority to raise. Under qemu-user, robust mutexes survive thread exit but not the death of a whole process (the emulator does not support `set_robust_list`). `PTHREAD_SCOPE_PROCESS`: `ENOTSUP`. |
 | Dynamic linking | `dlclose` never unmaps a library (constructors' state stays valid). `dlopen` in statically linked programs fails with a `dlerror` message. A library initializer run by `dlopen` that waits for another thread which itself calls `dlopen` deadlocks (as with glibc). |
-| wordexp | `WRDE_NOCMD` is reliable with a POSIX `/bin/sh` such as dash. When `/bin/sh` is bash, bash evaluates variable values recursively as arithmetic (`$((name))`, array subscripts, `${!name}`), so a word can assemble a command substitution in a variable without spelling it, e.g. through `${x:=…}`, and bash runs it. Closing this needs word expansion performed in-process instead of through `/bin/sh`. |
+| wordexp | Follows POSIX where glibc does not (the header of `src/misc/wordexp.c` lists each case): full POSIX arithmetic (glibc lacks comparisons, shifts, `?:`, variable names and assignments); unquoted expansion results are globbed; `${x?}` fails with `WRDE_BADVAL`; `WRDE_UNDEF` spares `${x:-w}` and the other default forms; `"$x"` with `x` empty is one empty field; `"$@"` with no arguments is no field and `"$*"` joins with the first IFS character; tilde expansion only at the start of a word; `$'…'` is decoded; `${x%p}` and the other pattern forms read `x` before expanding `p`; unquoted `$@` splits each argument on its own; on `WRDE_NOSPACE` the words already expanded are dropped; `$?` `$-` `$!` expand to `0`, empty and unset (glibc leaves them as text). `$0`, `$1`… and `$#` are the program's own arguments, as in glibc. The end of a `$(...)` is found by parenthesis counting, so a `case` pattern inside one needs its optional `(`. IFS characters are single bytes. |
 | stdio | `fflush(NULL)` syncs seekable input streams (POSIX), which costs an `lseek` and a re-read of the buffer per call for programs that read a file while calling `fflush(NULL)` often. `setvbuf` with a size hint above `SIZE_MAX - 8` fails and keeps the old buffer. Short `%c`/`%lc` fields are an input failure (glibc accepts them). In the C locale `swprintf` cannot format wide characters above 0xFF (`EILSEQ`). |
 | aio | Each request runs on its own thread. Requests on one descriptor may complete in any order, as POSIX allows. In-progress requests cannot be cancelled (`AIO_NOTCANCELED`). |
 | getaddrinfo | Returns no `SOCK_RAW` entries. Numeric ports above 65535 are rejected. |
