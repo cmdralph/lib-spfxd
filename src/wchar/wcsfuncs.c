@@ -210,6 +210,9 @@ int wcsncasecmp(const wchar_t *l, const wchar_t *r, size_t n)
 int wcwidth(wchar_t c)
 {
 	if ((uint32_t)c > 0x10ffff) return -1;
+	/* only printable characters have a width: unassigned code points,
+	 * surrogates and noncharacters (outside the print class) have none */
+	if (c && !__uni_print((uint32_t)c)) return -1;
 	return __uni_width((uint32_t)c);
 }
 

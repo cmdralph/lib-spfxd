@@ -18,6 +18,14 @@
 #define PURGE_LOW  512                   /* purge down to this (2 MiB) */
 #define NBINS 129                        /* bins 1..127 exact, 128 = 128+ pages */
 
+/* span->dirty of a free span.  A purge attempt always ends the span's
+ * candidacy (D_RESIDENT), but only a purge that provably zeroed every page
+ * clears D_NONZERO: madvise can fail (mlocked memory) or, with 16/64 KiB
+ * kernel pages, be unable to cover the span's edges. */
+#define D_RESIDENT 1   /* pages may be resident: counted, purge candidate */
+#define D_NONZERO  2   /* pages may hold nonzero data */
+#define D_USED     (D_RESIDENT | D_NONZERO)
+
 static volatile int heap_lock;
 static struct span *bins[NBINS];
 static uint64_t binmap[3];
@@ -78,6 +86,23 @@ static void sys_unmap(void *p, size_t len)
 	if (len) __syscall(SYS_munmap, p, len);
 }
 
+/* The kernel's page size.  The allocator's own unit stays 4 KiB (PAGE_SZ);
+ * only calls that the kernel checks or rounds (munmap, mremap, madvise)
+ * must respect the real granule, which is 16 or 64 KiB on some AArch64
+ * kernels. */
+static __inline uintptr_t kpage(void)
+{
+	return __libc.page_size ? __libc.page_size : PAGE_SZ;
+}
+
+/* Unmap a whole mapping [p, p + len) whose start may lie inside a kernel
+ * page (its first kernel page belongs to it too); munmap rounds len up. */
+static void unmap_region(void *p, size_t len)
+{
+	uintptr_t a = (uintptr_t)p & -kpage();
+	sys_unmap((void *)a, (uintptr_t)p + len - a);
+}
+
 /* A mapping of `len` bytes starting at S with (S + phase) % align == 0. */
 static void *map_aligned(size_t len, size_t align, size_t phase)
 {
@@ -86,8 +111,12 @@ static void *map_aligned(size_t len, size_t align, size_t phase)
 	if (!p) return 0;
 	uintptr_t s = (((uintptr_t)p + phase + align - 1) & -(uintptr_t)align) - phase;
 	if (s < (uintptr_t)p) s += align;
-	sys_unmap(p, s - (uintptr_t)p);
-	sys_unmap((void *)(s + len), (uintptr_t)p + len + align - (s + len));
+	/* Trim only kernel pages that hold no byte of [s, s + len): a trim
+	 * rounded out would cut into the block, one rounded in fails. */
+	uintptr_t pg = kpage(), lo = s & -pg, hi = (s + len + pg - 1) & -pg;
+	uintptr_t end = (uintptr_t)p + len + align;
+	sys_unmap(p, lo - (uintptr_t)p);
+	if (hi < end) sys_unmap((void *)hi, end - hi);
 	return (void *)s;
 }
 
@@ -137,7 +166,7 @@ static void bin_insert(struct span *s)
 	bins[b] = s;
 	s->in_list = 1;
 	binmap[b >> 6] |= 1ULL << (b & 63);
-	if (s->dirty) dirty_free_pages += s->npages;
+	if (s->dirty & D_RESIDENT) dirty_free_pages += s->npages;
 	if (s->npages == SEG_USABLE) empty_segments++;
 }
 
@@ -149,7 +178,7 @@ static void bin_remove(struct span *s)
 	if (s->next) s->next->prev = s->prev;
 	s->in_list = 0;
 	if (!bins[b]) binmap[b >> 6] &= ~(1ULL << (b & 63));
-	if (s->dirty) dirty_free_pages -= s->npages;
+	if (s->dirty & D_RESIDENT) dirty_free_pages -= s->npages;
 	if (s->npages == SEG_USABLE) empty_segments--;
 }
 
@@ -233,16 +262,33 @@ static struct span *heap_alloc(size_t n)
 	}
 	if (s->npages > n) split_tail(s, n, s->dirty);
 	s->in_list = 0;
+	/* Map the boundary pages now, while the heap lock is held: heap_free()
+	 * of the right-hand neighbour finds this span through its last page,
+	 * which split_tail() left pointing at a stale descriptor. */
+	map_span(s, 0);
 	return s;
+}
+
+/* Give a free span's pages back to the kernel; nonzero when every page of
+ * the span now reads as zero.  Only whole kernel pages inside the span are
+ * discarded: the kernel rejects an unaligned start, and would round the
+ * length out over live neighbours. */
+static int purge_span(struct span *s)
+{
+	uintptr_t pg = kpage(), a = (uintptr_t)span_base(s);
+	uintptr_t e = a + ((size_t)s->npages << PAGE_SHIFT);
+	uintptr_t ia = (a + pg - 1) & -pg, ie = e & -pg;
+	if (ia >= ie) return 0;
+	if (__syscall(SYS_madvise, ia, ie - ia, MADV_DONTNEED)) return 0;
+	return ia == a && ie == e;
 }
 
 static void purge(size_t target)
 {
 	for (int b = NBINS - 1; b >= 1 && dirty_free_pages > target; b--) {
 		for (struct span *s = bins[b]; s && dirty_free_pages > target; s = s->next) {
-			if (!s->dirty) continue;
-			__syscall(SYS_madvise, span_base(s), (size_t)s->npages << PAGE_SHIFT, MADV_DONTNEED);
-			s->dirty = 0;
+			if (!(s->dirty & D_RESIDENT)) continue;
+			s->dirty = purge_span(s) ? 0 : D_NONZERO;
 			dirty_free_pages -= s->npages;
 		}
 	}
@@ -309,15 +355,20 @@ static struct span *new_small_span(unsigned cls)
 	size_t pages = __malloc_class_pages[cls];
 	__lock(&heap_lock);
 	struct span *s = heap_alloc(pages);
+	if (s) {
+		/* Initialise under the heap lock.  heap_free() decides whether a
+		 * neighbour may be merged from its kind (and in_list, which the
+		 * class lock alone sets later): while kind still read SPAN_FREE,
+		 * a concurrent free next door could swallow this live span. */
+		s->kind = SPAN_SMALL;
+		s->cls = (uint8_t)cls;
+		s->used = 0;
+		s->bump = 0;
+		s->free = 0;
+		s->capacity = (uint16_t)((pages << PAGE_SHIFT) / __malloc_class_size[cls]);
+		map_span(s, 1);
+	}
 	__unlock(&heap_lock);
-	if (!s) return 0;
-	s->kind = SPAN_SMALL;
-	s->cls = (uint8_t)cls;
-	s->used = 0;
-	s->bump = 0;
-	s->free = 0;
-	s->capacity = (uint16_t)((pages << PAGE_SHIFT) / __malloc_class_size[cls]);
-	map_span(s, 1);
 	return s;
 }
 
@@ -393,7 +444,7 @@ static void central_flush(unsigned cls, struct tcache_bin *tb, unsigned n)
 			/* Fully free and not the class's last span: back to the heap. */
 			partial_remove(c, s);
 			__lock(&heap_lock);
-			heap_free(s, 1);
+			heap_free(s, D_USED);
 			__unlock(&heap_lock);
 		}
 	}
@@ -541,9 +592,8 @@ static void *large_alloc(size_t n, int *zeroed)
 	__lock(&heap_lock);
 	struct span *s = heap_alloc(pages);
 	if (s) {
-		if (zeroed) *zeroed = !s->dirty;
+		if (zeroed) *zeroed = !(s->dirty & D_NONZERO);
 		s->kind = SPAN_LARGE;
-		map_span(s, 0);
 	}
 	__unlock(&heap_lock);
 	return s ? span_base(s) : 0;
@@ -625,7 +675,7 @@ static void *huge_alloc(size_t n, size_t align)
 static void huge_free(struct segment *g)
 {
 	g->magic = 0;
-	sys_unmap(g, g->map_len);
+	unmap_region(g, g->map_len);
 }
 
 static void *huge_realloc(struct segment *g, size_t n)
@@ -634,11 +684,19 @@ static void *huge_realloc(struct segment *g, size_t n)
 	if (n > SIZE_MAX / 2 - off) return 0;
 	size_t len = (off + n + PAGE_SZ - 1) & ~(PAGE_SZ - 1);
 	if (len <= g->map_len) {
-		sys_unmap((unsigned char *)g + len, g->map_len - len);
+		/* keep the kernel page that holds the new end */
+		uintptr_t pg = kpage(), cut = ((uintptr_t)g + len + pg - 1) & -pg;
+		uintptr_t end = (uintptr_t)g + g->map_len;
+		if (cut < end) sys_unmap((void *)cut, end - cut);
 		g->map_len = len;
 		return (unsigned char *)g + off;
 	}
-	long r = __syscall(SYS_mremap, g, g->map_len, len, 0, 0);
+	/* mremap wants a kernel-page-aligned address; g lies a fixed distance d
+	 * above one (d is 0 unless kernel pages exceed 4 KiB), and so does any
+	 * place map_aligned picks for the same alignment and phase. */
+	size_t d = (uintptr_t)g & (kpage() - 1);
+	unsigned char *base = (unsigned char *)g - d;
+	long r = __syscall(SYS_mremap, base, g->map_len + d, len + d, 0, 0);
 	if (!__is_err(r)) {
 		g->map_len = len;
 		return (unsigned char *)g + off;
@@ -646,14 +704,14 @@ static void *huge_realloc(struct segment *g, size_t n)
 	/* Move the pages (header included) to a correctly aligned new place. */
 	size_t align = (size_t)g->hdr_pages << PAGE_SHIFT, o2, malign, phase;
 	huge_layout(align, &o2, &malign, &phase);
-	void *dst = map_aligned(len, malign, phase);
+	unsigned char *dst = map_aligned(len, malign, phase);
 	if (!dst) return 0;
-	r = __syscall(SYS_mremap, g, g->map_len, len, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
+	r = __syscall(SYS_mremap, base, g->map_len + d, len + d, MREMAP_MAYMOVE | MREMAP_FIXED, dst - d);
 	if (__is_err(r)) {
-		sys_unmap(dst, len);
+		unmap_region(dst, len);
 		return 0;
 	}
-	g = dst;
+	g = (struct segment *)dst;
 	g->map_len = len;
 	return (unsigned char *)g + off;
 }
@@ -725,7 +783,7 @@ void free(void *p)
 	}
 	if (s->kind == SPAN_LARGE && (unsigned char *)p == span_base(s)) {
 		__lock(&heap_lock);
-		heap_free(s, 1);
+		heap_free(s, D_USED);
 		__unlock(&heap_lock);
 		return;
 	}
@@ -767,7 +825,7 @@ static int large_resize(struct span *s, size_t n)
 		t->in_list = 0;
 		s->npages = (uint16_t)pages;
 		map_span(s, 0);
-		heap_free(t, 1);
+		heap_free(t, D_USED);
 		ok = 1;
 	} else {
 		struct segment *g = seg_of(s);

@@ -22,8 +22,11 @@ int strverscmp(const char *l0, const char *r0)
 		else if (c != '0') z = 0;
 	}
 
-	if (l[dp] != '0' && r[dp] != '0') {
-		/* Integer comparison: the longer digit run is larger. */
+	if (l[dp] != '0' && r[dp] != '0' && (dp < i || (dig(l[i]) && dig(r[i])))) {
+		/* Integer comparison: the longer digit run is larger.  Only
+		 * when the difference lies inside a digit run on both sides:
+		 * if one side has no digits there, the bytes compare as in
+		 * strcmp ("a" > "1"). */
 		size_t j;
 		for (j = i; dig(l[j]); j++)
 			if (!dig(r[j])) return 1;

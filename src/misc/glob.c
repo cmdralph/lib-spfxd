@@ -14,6 +14,7 @@
 #include <glob.h>
 #include <limits.h>
 #include <pwd.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -84,8 +85,9 @@ static int expand(struct ctx *c, char *buf, size_t blen, const char *pat)
 	}
 	if (!*pat) {
 		struct stat st;
-		if (blen && lstat(buf, &st)) return 0;
-		int dir = blen ? is_dir(buf) : 0;
+		/* an empty pattern names no file */
+		if (!blen || lstat(buf, &st)) return 0;
+		int dir = is_dir(buf);
 		if ((c->flags & GLOB_ONLYDIR) && !dir) return 0;
 		return add(c, buf, (c->flags & GLOB_MARK) && dir);
 	}
@@ -105,17 +107,21 @@ static int expand(struct ctx *c, char *buf, size_t blen, const char *pat)
 		return r;
 	}
 
-	char comp[NAME_MAX + 1];
-	if (clen > NAME_MAX) return 0;
+	/* NAME_MAX limits the names matched, not the pattern component
+	 * ("[aA][bB]..." is four times as long as what it matches) */
+	char small[NAME_MAX + 1], *comp = clen < sizeof small ? small : malloc(clen + 1);
+	if (!comp) return -1;
 	memcpy(comp, pat, clen);
 	comp[clen] = 0;
 	DIR *d = opendir(blen ? buf : ".");
 	if (!d) {
+		int r = 0;
 		if ((c->errfunc && c->errfunc(blen ? buf : ".", errno)) || (c->flags & GLOB_ERR)) {
 			c->err = GLOB_ABORTED;
-			return -1;
+			r = -1;
 		}
-		return 0;
+		if (comp != small) free(comp);
+		return r;
 	}
 	struct dirent *de;
 	int r = 0;
@@ -138,6 +144,7 @@ static int expand(struct ctx *c, char *buf, size_t blen, const char *pat)
 		if (r) break;
 	}
 	closedir(d);
+	if (comp != small) free(comp);
 	return r;
 }
 
@@ -198,8 +205,9 @@ int glob(const char *restrict pat, int flags, int (*errfunc)(const char *, int),
 	if (!(flags & GLOB_NOSORT)) qsort(c.v, c.n, sizeof *c.v, cmp);
 
 	size_t old = (flags & GLOB_APPEND) ? g->gl_pathc : 0;
-	char **nv = realloc((flags & GLOB_APPEND) ? g->gl_pathv : 0,
-		(offs + old + c.n + 1) * sizeof *nv);
+	/* gl_offs comes from the caller: the size must not wrap */
+	char **nv = offs >= SIZE_MAX / sizeof *nv - old - c.n - 1 ? 0 :
+		realloc((flags & GLOB_APPEND) ? g->gl_pathv : 0, (offs + old + c.n + 1) * sizeof *nv);
 	if (!nv) {
 		for (size_t i = 0; i < c.n; i++) free(c.v[i]);
 		free(c.v);

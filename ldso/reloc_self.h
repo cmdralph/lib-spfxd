@@ -13,6 +13,9 @@
  *   GLOB_DAT/JUMP_SLOT/64 relocations are resolved against the object's own
  *   definitions as a provisional binding (the dynamic linker rebinds them
  *   later in the proper global lookup order).
+ *   IRELATIVE relocations are skipped: their resolvers may need the C
+ *   runtime, so they are applied later (by the dynamic linker's relocation
+ *   pass for libc.so, by __libc_start_main for a static PIE).
  */
 #ifndef _SPFXD_RELOC_SELF_H
 #define _SPFXD_RELOC_SELF_H

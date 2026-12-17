@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include "pthread_impl.h"
+#include "spawn_impl.h"
 
 int system(const char *cmd)
 {
@@ -36,10 +37,16 @@ int system(const char *cmd)
 	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
 
 	char *argv[] = { (char *)"sh", (char *)"-c", (char *)cmd, 0 };
-	r = posix_spawn(&pid, _PATH_BSHELL, 0, &attr, argv, __environ);
+	int exec_failed;
+	r = __posix_spawn_child_err(&pid, _PATH_BSHELL, &attr, argv, __environ, &exec_failed);
 	posix_spawnattr_destroy(&attr);
 	if (!r) {
 		while (waitpid(pid, &status, 0) < 0 && errno == EINTR);
+	} else if (exec_failed) {
+		/* POSIX: a shell that cannot be executed looks like one that
+		 * terminated with exit(127); -1 is only for failing to create
+		 * the child or to get its status */
+		status = 127 << 8;
 	} else {
 		errno = r;
 	}

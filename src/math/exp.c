@@ -153,7 +153,10 @@ double exp10(double x)
 		if (__builtin_isinf(x)) return x > 0 ? x : 0.0;
 		if (x > 308.3) return __math_oflow(0);
 		if (x < -324.0) return __math_uflow(0);
-	} else if (unlikely(top < 0x3c9)) {
+	} else if (unlikely(top < 0x3c7)) {
+		/* |x| < 2^-56: |x ln10| < 2^-54.8 stays inside the rounding
+		 * interval of 1 and has the sign of x, so 1 + x rounds the same
+		 * way in every mode (at 2^-54 it would not: ln10 > 1) */
 		return 1.0 + x;
 	}
 	if (HAVE_FMA()) return exp10_fma(x);

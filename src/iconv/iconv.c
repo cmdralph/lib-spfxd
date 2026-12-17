@@ -222,6 +222,18 @@ static int decode(struct conv *c, const unsigned char *s, size_t n, uint32_t *wc
 	return -1;
 }
 
+/* Size of a code unit of the source encoding: what //IGNORE skips. */
+static size_t unit_size(int from)
+{
+	switch (from) {
+	case C_UTF16: case C_UTF16LE: case C_UTF16BE: case C_UCS2: case C_UCS2LE: case C_UCS2BE:
+		return 2;
+	case C_UTF32: case C_UTF32LE: case C_UTF32BE: case C_UCS4LE: case C_UCS4BE:
+		return 4;
+	}
+	return 1;
+}
+
 static void put16(unsigned char *p, unsigned v, int le)
 {
 	if (le) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
@@ -351,8 +363,12 @@ size_t iconv(iconv_t cd, char **restrict in, size_t *restrict inb, char **restri
 		}
 		if (l == -1) {
 			if (c->ignore) {
-				s++;
-				n--;
+				/* drop the whole invalid code unit so that the input
+				 * stays aligned (a high surrogate not followed by a
+				 * low one is a unit of its own) */
+				size_t u = unit_size(c->from);
+				s += u;
+				n -= u;
 				ignored = 1;
 				continue;
 			}

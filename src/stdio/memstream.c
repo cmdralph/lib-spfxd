@@ -22,13 +22,15 @@ static FILE *new_stream(void *cookie, int rd, int wr, size_t bufsz)
 	return __ofl_add(f);
 }
 
-/* Write the pending buffer [wbase, wpos), then data, through fn. */
+/* Write the pending buffer [wbase, wpos), then data, through fn.  Returns
+ * how many bytes of data were accepted, so a short write is reported as
+ * such (fwrite counts the elements that made it). */
 static size_t flush_through(FILE *f, const unsigned char *data, size_t len,
 	size_t (*fn)(void *, const unsigned char *, size_t))
 {
-	size_t pend = (size_t)(f->wpos - f->wbase);
+	size_t pend = (size_t)(f->wpos - f->wbase), done = 0;
 	if (pend && fn(f->cookie, f->wbase, pend) != pend) goto fail;
-	size_t done = len ? fn(f->cookie, data, len) : 0;
+	done = len ? fn(f->cookie, data, len) : 0;
 	f->wpos = f->wbase = f->buf;
 	f->wend = f->buf + f->buf_size;
 	if (done != len) goto fail;
@@ -36,7 +38,7 @@ static size_t flush_through(FILE *f, const unsigned char *data, size_t len,
 fail:
 	f->wpos = f->wbase = f->wend = 0;
 	f->flags |= F_ERR;
-	return 0;
+	return done;
 }
 
 /* ---- fmemopen ---- */
@@ -44,6 +46,7 @@ fail:
 struct fmem {
 	unsigned char *buf;
 	size_t size, pos, len;   /* len: current content length */
+	size_t lim;              /* writes stop here: size, or size - 1 */
 	int mode;                /* 'r', 'w', 'a' */
 	int owned;
 };
@@ -52,14 +55,16 @@ static size_t fmem_put(void *c, const unsigned char *s, size_t n)
 {
 	struct fmem *m = c;
 	if (m->mode == 'a') m->pos = m->len;
-	size_t room = m->size - m->pos;
+	size_t room = m->pos < m->lim ? m->lim - m->pos : 0;
 	size_t k = n < room ? n : room;
 	memcpy(m->buf + m->pos, s, k);
 	m->pos += k;
 	if (m->pos > m->len) m->len = m->pos;
-	/* keep the content NUL terminated when there is room */
+	/* keep the content NUL terminated when there is room; a write that
+	 * does not fit never overwrites what is stored (a stream open for
+	 * writing only keeps the last byte for the NUL, see fmemopen) */
 	if (m->len < m->size) m->buf[m->len] = 0;
-	else if (k < n && m->size) m->buf[m->size - 1] = 0;
+	if (k < n) errno = ENOSPC;
 	return k;
 }
 
@@ -119,6 +124,13 @@ FILE *fmemopen(void *restrict buf, size_t size, const char *restrict mode)
 	m->size = size;
 	m->mode = *mode;
 	int plus = !!strchr(mode, '+');
+	/* POSIX: a stream open for writing only ("w", "a") ends with a null
+	 * byte when flushed or closed, at the end of the buffer if the
+	 * contents fill it, while an update stream gets one only if it fits.
+	 * Rather than overwrite a byte already reported written, writes to a
+	 * write-only stream stop one byte short of the end (buf[size - 1] is
+	 * never written), so what they store is always terminated. */
+	m->lim = *mode != 'r' && !plus ? size - 1 : size;
 	if (*mode == 'r') m->len = size;
 	else if (*mode == 'w') m->buf[0] = 0;
 	else m->pos = m->len = strnlen(buf, size);
@@ -150,7 +162,10 @@ static int ms_grow(struct mstream *m, size_t need)
 	if (need < m->cap) return 0;
 	size_t cap = m->cap ? m->cap : 64;
 	while (cap <= need) {
-		if (cap > SIZE_MAX / 2) return -1;
+		if (cap > SIZE_MAX / 2) {
+			errno = ENOMEM;
+			return -1;
+		}
 		cap *= 2;
 	}
 	char *n = realloc(m->buf, cap);
@@ -165,7 +180,11 @@ static int ms_grow(struct mstream *m, size_t need)
 static size_t ms_put(void *c, const unsigned char *s, size_t n)
 {
 	struct mstream *m = c;
-	if (n > SIZE_MAX - m->pos - 1 || ms_grow(m, m->pos + n + 1)) return 0;
+	if (n > SIZE_MAX - m->pos - 1) {
+		errno = ENOMEM;
+		return 0;
+	}
+	if (ms_grow(m, m->pos + n + 1)) return 0;
 	memcpy(m->buf + m->pos, s, n);
 	m->pos += n;
 	if (m->pos > m->len) m->len = m->pos;
@@ -238,7 +257,10 @@ static int wms_grow(struct wmstream *m, size_t need)
 	if (need < m->cap) return 0;
 	size_t cap = m->cap ? m->cap : 64;
 	while (cap <= need) {
-		if (cap > SIZE_MAX / 2 / sizeof(wchar_t)) return -1;
+		if (cap > SIZE_MAX / 2 / sizeof(wchar_t)) {
+			errno = ENOMEM;
+			return -1;
+		}
 		cap *= 2;
 	}
 	wchar_t *n = realloc(m->buf, cap * sizeof *n);

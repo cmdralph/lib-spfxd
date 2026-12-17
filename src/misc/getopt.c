@@ -97,6 +97,22 @@ static void permute(char *const *argv, int from, int to)
 	av[to] = tmp;
 }
 
+/* An option element found at perm_from behind skipped non-options that
+ * start at perm_start.  A short-option cluster ("-abc") is parsed over
+ * several calls, and the letter that ends it may take the next element as
+ * its argument, so the element is moved only once it is fully consumed.
+ * perm_start < 0: nothing pending. */
+static int perm_start = -1, perm_from;
+
+/* Move the elements consumed since perm_from in front of the skipped
+ * non-options, and point optind just past them. */
+static void finish_perm(char *const *argv, int start, int from)
+{
+	int cnt = optind - from;
+	for (int k = 0; k < cnt; k++) permute(argv, from + k, start + k);
+	optind = start + cnt;
+}
+
 static int long_core(int argc, char *const *argv, const char *optstring,
 	const struct option *longopts, int *idx, int only)
 {
@@ -105,6 +121,16 @@ static int long_core(int argc, char *const *argv, const char *optstring,
 		optreset = 0;
 		optpos = 0;
 		optind = 1;
+	}
+	if (!optpos || optind != perm_from) perm_start = -1;
+	if (perm_start >= 0) {
+		/* the rest of a cluster that still sits behind non-options */
+		int start = perm_start, r = getopt(argc, argv, optstring);
+		if (!optpos) {
+			perm_start = -1;
+			finish_perm(argv, start, perm_from);
+		}
+		return r;
 	}
 	if (optind >= argc || !argv[optind]) return -1;
 
@@ -121,18 +147,21 @@ static int long_core(int argc, char *const *argv, const char *optstring,
 		if (i >= argc || !argv[i]) return -1;
 		int start = optind;
 		optind = i;
-		int cnt = 1;
 		if (argv[i][0] == '-' && argv[i][1] == '-' && !argv[i][2]) {
 			permute(argv, i, start);
 			optind = start + 1;
 			return -1;
 		}
 		int r = long_core(argc, argv, optstring, longopts, idx, only);
+		if (optpos) {
+			/* inside a cluster: move it once it is used up */
+			perm_start = start;
+			perm_from = i;
+			return r;
+		}
 		/* move the option (and a separate argument, if consumed) before
 		 * the skipped non-options */
-		cnt = optind - i;
-		for (int k = 0; k < cnt; k++) permute(argv, i + k, start + k);
-		optind = start + cnt;
+		finish_perm(argv, start, i);
 		return r;
 	}
 

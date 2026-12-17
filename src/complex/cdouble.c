@@ -21,6 +21,11 @@
 #define T_SCALE_UP 0x1p200
 #define T_SCALE_DOWN_SQRT 0x1p-100
 #define T_TANH_BIG 22.0
+/* e^T_EXP_STEP is finite; exp overflows just above T_EXP_OFLOW and
+ * sinh/cosh just above T_SINH_OFLOW (ln T_MAX, ln 2 T_MAX) */
+#define T_EXP_STEP 709.0
+#define T_EXP_OFLOW 709.78
+#define T_SINH_OFLOW 710.475
 #define T_BIG 0x1p500
 #define T_LN2 0x1.62e42fefa39efp-1
 #define T_PIO2 0x1.921fb54442d18p0

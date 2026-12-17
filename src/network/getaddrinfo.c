@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include "netdb_impl.h"
 
@@ -107,6 +108,8 @@ int getaddrinfo(const char *restrict host, const char *restrict serv,
 		}
 	} else {
 		naddrs = __lookup_name(addrs, canon, host, qfamily, flags);
+		/* EAI_NODATA (name without addresses) is not a POSIX code */
+		if (naddrs == EAI_NODATA) return EAI_NONAME;
 		if (naddrs < 0) return naddrs;
 		if (!naddrs) return EAI_NONAME;
 	}
@@ -223,11 +226,37 @@ static const char *serv_name(int port, const char *proto, char *buf, size_t len)
 	return r;
 }
 
+/* Is the domain part of host (after its first dot) the local domain: that
+ * of the system's host name, or else the resolv.conf domain/first search
+ * entry?  Trailing dots and letter case do not matter. */
+static int in_local_domain(const char *host)
+{
+	const char *dom = strchr(host, '.'), *loc;
+	char hn[256], *ld;
+	struct resolv_conf conf;
+	if (!dom || !*++dom) return 0;
+	if (!gethostname(hn, sizeof hn) && (hn[sizeof hn - 1] = 0, ld = strchr(hn, '.')) && ld[1]) {
+		loc = ld + 1;
+	} else {
+		__get_resolv_conf(&conf);
+		ld = conf.search;
+		while (*ld == ' ' || *ld == '\t') ld++;
+		ld[strcspn(ld, " \t")] = 0;
+		loc = ld;
+	}
+	size_t dl = strlen(dom), ll = strlen(loc);
+	if (dl && dom[dl - 1] == '.') dl--;
+	if (ll && loc[ll - 1] == '.') ll--;
+	return ll && dl == ll && !strncasecmp(dom, loc, dl);
+}
+
 int getnameinfo(const struct sockaddr *restrict sa, socklen_t sl, char *restrict host,
                 socklen_t hostlen, char *restrict serv, socklen_t servlen, int flags)
 {
 	struct address a;
 	int port;
+	if (flags & ~(NI_NUMERICHOST | NI_NUMERICSERV | NI_NOFQDN | NI_NAMEREQD | NI_DGRAM | NI_NUMERICSCOPE))
+		return EAI_BADFLAGS;
 	memset(&a, 0, sizeof a);
 	if (sa->sa_family == AF_INET) {
 		if (sl < sizeof(struct sockaddr_in)) return EAI_FAMILY;
@@ -252,10 +281,8 @@ int getnameinfo(const struct sockaddr *restrict sa, socklen_t sl, char *restrict
 			int r = __reverse_lookup(&a, host, hostlen, flags & NI_NAMEREQD);
 			if (!r) {
 				done = 1;
-				if (flags & NI_NOFQDN) {
-					char *dot = strchr(host, '.');
-					if (dot) *dot = 0;
-				}
+				/* NI_NOFQDN: only the node name, for local hosts */
+				if ((flags & NI_NOFQDN) && in_local_domain(host)) *strchr(host, '.') = 0;
 			} else if (r == EAI_OVERFLOW) {
 				return r;
 			} else if (flags & NI_NAMEREQD) {

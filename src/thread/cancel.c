@@ -9,8 +9,17 @@
  * immediately in asynchronous mode, and otherwise leaves the request
  * pending for the next cancellation point.
  *
- * Nothing here costs anything until the first pthread_cancel: before that
- * __syscall_cp is an ordinary system call.
+ * Once a second thread exists, every cancellation point runs inside the
+ * window while the thread has cancellation enabled, even before the
+ * process's first pthread_cancel (which is what installs the handler): a
+ * thread may already be blocked in one when that call comes, and an
+ * ordinary system call there would just be restarted (SA_RESTART) and the
+ * request lost.  A single-threaded process (or a fork child) can still
+ * cancel itself with pthread_cancel(pthread_self()); that sets can_cancel,
+ * which also routes its cancellation points through the window.  With
+ * neither flag set nobody can have asked for cancellation, and the dynamic
+ * linker's early I/O (before the thread pointer exists) relies on
+ * __syscall_cp then staying an ordinary system call.
  */
 #include <errno.h>
 #include <signal.h>
@@ -33,7 +42,7 @@ hidden long __cancel(void)
 hidden long __syscall_cp_c(long nr, long a, long b, long c, long d, long e, long f)
 {
 	struct pthread *self;
-	if (!__libc.can_cancel || (self = __self())->cancel_disable)
+	if (!(__libc.threaded || __libc.can_cancel) || (self = __self())->cancel_disable)
 		return __syscall6(nr, a, b, c, d, e, f);
 	long r = __syscall_cp_asm(&self->cancel, nr, a, b, c, d, e, f);
 	if (r == -EINTR && nr != SYS_close && self->cancel && !self->cancel_disable)

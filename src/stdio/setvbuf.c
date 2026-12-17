@@ -5,6 +5,7 @@
  * slack.  With a NULL buffer and a size larger than the current buffer, a
  * buffer of that size is allocated.  Must be used before any I/O.
  */
+#include <stdint.h>
 #include <stdlib.h>
 #include "stdio_impl.h"
 
@@ -25,7 +26,9 @@ int setvbuf(FILE *restrict f, char *restrict buf, int mode, size_t size)
 		f->buf_size = f->buf_cap = size - UNGET;
 	} else if (size > f->buf_cap || !f->buf_cap) {
 		size_t want = size > f->buf_cap ? size : BUFSIZ;
-		unsigned char *nb = malloc(want + UNGET);
+		/* the size is only a hint, but one so large that want + UNGET
+		 * wraps cannot be honoured */
+		unsigned char *nb = want <= SIZE_MAX - UNGET ? malloc(want + UNGET) : 0;
 		if (nb) {
 			if (f->flags & F_ABUF) free(f->buf - UNGET);
 			f->flags |= F_ABUF;

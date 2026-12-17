@@ -44,8 +44,14 @@ int __lookup_ipliteral(struct address *buf, const char *name, int family)
 	memcpy(buf->addr, &a6, 16);
 	buf->scopeid = 0;
 	if (p) {
-		char *e;
-		unsigned long id = strtoul(p + 1, &e, 10);
+		/* a numeric zone index is plain decimal digits that fit in
+		 * 32 bits (RFC 4007 11.2); anything else is an interface name
+		 * (parsed by hand: errno must not be cleared on success) */
+		const char *e = p + 1;
+		unsigned long long id = 0;
+		for (; isdigit((unsigned char)*e); e++)
+			if (id <= 0xffffffffULL) id = id * 10 + (unsigned)(*e - '0');
+		if (!*e && id > 0xffffffffULL) return EAI_NONAME;
 		if (*e || e == p + 1) {
 			if (!IN6_IS_ADDR_LINKLOCAL(&a6) && !IN6_IS_ADDR_MC_LINKLOCAL(&a6)) return EAI_NONAME;
 			id = if_nametoindex(p + 1);
@@ -96,18 +102,20 @@ struct dns_ctx {
 	struct address *buf;
 	int cnt;
 	char *canon;
-	int family;
+	int qtype;     /* RR type of the query this answer belongs to */
 };
 
 static int dns_cb(void *c, int type, const unsigned char *data, int len, const unsigned char *pkt, int plen)
 {
 	struct dns_ctx *ctx = c;
 	char tmp[256];
-	if (type == 1 && len == 4 && ctx->cnt < MAXADDRS) {
+	/* only address records of the type asked for: an AAAA record in
+	 * the answer to an A query must not yield an IPv6 result */
+	if (type == 1 && ctx->qtype == 1 && len == 4 && ctx->cnt < MAXADDRS) {
 		ctx->buf[ctx->cnt].family = AF_INET;
 		ctx->buf[ctx->cnt].scopeid = 0;
 		memcpy(ctx->buf[ctx->cnt++].addr, data, 4);
-	} else if (type == 28 && len == 16 && ctx->cnt < MAXADDRS) {
+	} else if (type == 28 && ctx->qtype == 28 && len == 16 && ctx->cnt < MAXADDRS) {
 		ctx->buf[ctx->cnt].family = AF_INET6;
 		ctx->buf[ctx->cnt].scopeid = 0;
 		memcpy(ctx->buf[ctx->cnt++].addr, data, 16);
@@ -118,15 +126,16 @@ static int dns_cb(void *c, int type, const unsigned char *data, int len, const u
 	return 0;
 }
 
-/* Query one fully qualified name: >0 addresses, 0 no such name / no
- * data, <0 an EAI_ error. */
+/* Query one fully qualified name: >0 addresses, 0 no such name,
+ * EAI_NODATA the name exists without addresses of the family, <0
+ * another EAI_ error. */
 static int name_from_dns(struct address *buf, char *canon, const char *name, int family,
                          const struct resolv_conf *conf)
 {
 	unsigned char qbuf[2][280], abuf[2][4800];
 	const unsigned char *qp[2];
 	unsigned char *ap[2] = { abuf[0], abuf[1] };
-	int qlens[2], alens[2], nq = 0;
+	int qlens[2], alens[2], qtypes[2], nq = 0;
 	static const struct { int af, rr; } afrr[2] = { { AF_INET6, 28 }, { AF_INET, 1 } };
 	for (int i = 0; i < 2; i++) {
 		if (family != afrr[i].af) {
@@ -136,25 +145,28 @@ static int name_from_dns(struct address *buf, char *canon, const char *name, int
 		if (qlens[nq] < 0) return EAI_NONAME;
 		qbuf[nq][3] = 0;
 		qp[nq] = qbuf[nq];
+		qtypes[nq] = afrr[i].rr;
 		nq++;
 	}
 	int r = __dns_send(qp, qlens, ap, alens, sizeof abuf[0], nq, conf);
 	if (r) return r;
-	struct dns_ctx ctx = { buf, 0, canon, family };
+	struct dns_ctx ctx = { buf, 0, canon, 0 };
 	int nx = 0;
 	for (int i = 0; i < nq; i++) {
 		if (alens[i] < 12) return EAI_AGAIN;
 		int rcode = abuf[i][3] & 15;
 		if (rcode == 3) { nx++; continue; }
 		if (rcode) return rcode == 2 ? EAI_AGAIN : EAI_FAIL;
+		ctx.qtype = qtypes[i];
 		__dns_parse(abuf[i], alens[i], dns_cb, &ctx);
 	}
 	if (ctx.cnt) {
 		if (!*canon) strcpy(canon, name);
 		return ctx.cnt;
 	}
-	(void)nx;
-	return 0;
+	/* NXDOMAIN on any query means there is no such name; otherwise
+	 * the name exists but has no records of the family (NODATA) */
+	return nx ? 0 : EAI_NODATA;
 }
 
 static int name_from_dns_search(struct address *buf, char *canon, const char *name, int family)
@@ -166,11 +178,15 @@ static int name_from_dns_search(struct address *buf, char *canon, const char *na
 	for (size_t i = 0; i < l; i++) if (name[i] == '.') dots++;
 	int absolute = l && name[l - 1] == '.';
 	char fq[512];
-	int r;
+	int r, nodata = 0;
+	/* A name that exists without addresses (EAI_NODATA) does not stop
+	 * the search, but is reported in preference to "no such name". */
 	if (absolute || dots >= conf.ndots) {
 		canon[0] = 0;
 		r = name_from_dns(buf, canon, name, family, &conf);
-		if (r || absolute) return r ? r : EAI_NONAME;
+		if (r == EAI_NODATA) nodata = 1;
+		else if (r) return r;
+		if (absolute) return nodata ? EAI_NODATA : EAI_NONAME;
 	}
 	for (const char *p = conf.search, *z; *p; p = z) {
 		while (*p == ' ' || *p == '\t') p++;
@@ -184,14 +200,16 @@ static int name_from_dns_search(struct address *buf, char *canon, const char *na
 		fq[l + 1 + dl] = 0;
 		canon[0] = 0;
 		r = name_from_dns(buf, canon, fq, family, &conf);
-		if (r) return r;
+		if (r == EAI_NODATA) nodata = 1;
+		else if (r) return r;
 	}
 	if (dots < conf.ndots) {
 		canon[0] = 0;
 		r = name_from_dns(buf, canon, name, family, &conf);
-		if (r) return r;
+		if (r == EAI_NODATA) nodata = 1;
+		else if (r) return r;
 	}
-	return EAI_NONAME;
+	return nodata ? EAI_NODATA : EAI_NONAME;
 }
 
 /* RFC 6724 default policy table precedence */
@@ -310,9 +328,39 @@ static int serv_from_file(const char *name, const char *proto, uint16_t *port)
 	return found;
 }
 
+#define PROTO_SCTP 132
+#define PROTO_UDPLITE 136
+
 int __lookup_serv(struct service *buf, const char *name, int proto, int socktype, int flags)
 {
 	int cnt = 0;
+	/* Any socket type, but a protocol other than TCP or UDP: results are
+	 * only for that protocol, so it needs a socket type of its own. */
+	if (!socktype && proto && proto != IPPROTO_TCP && proto != IPPROTO_UDP) {
+		if (proto == PROTO_SCTP) socktype = SOCK_STREAM;
+		else if (proto == PROTO_UDPLITE) socktype = SOCK_DGRAM;
+		else return EAI_SERVICE;
+		unsigned long port = 0;
+		if (name) {
+			char *e;
+			if (!*name) return EAI_SERVICE;
+			port = strtoul(name, &e, 10);
+			if (*e) {
+				uint16_t p;
+				if (flags & AI_NUMERICSERV) return EAI_NONAME;
+				/* the IANA registry gives a service the same port
+				 * on every transport */
+				if (!serv_from_file(name, proto == PROTO_SCTP ? "sctp" : "udplite", &p) &&
+				    !serv_from_file(name, socktype == SOCK_STREAM ? "tcp" : "udp", &p))
+					return EAI_SERVICE;
+				port = p;
+			} else if (port > 65535) {
+				return EAI_SERVICE;
+			}
+		}
+		buf[0] = (struct service){ (uint16_t)port, (unsigned char)proto, (unsigned char)socktype };
+		return 1;
+	}
 	switch (socktype) {
 	case SOCK_STREAM:
 		if (!proto) proto = IPPROTO_TCP;

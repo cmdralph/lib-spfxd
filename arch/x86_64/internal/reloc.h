@@ -23,4 +23,14 @@
 #define REL_32S       R_X86_64_32S
 #define REL_SIZE64    R_X86_64_SIZE64
 
+
+#define LDSO_GLIBC_NAME "ld-linux-x86-64.so.2"   /* glibc's interpreter name */
+
+/* IFUNC resolvers take no arguments on x86-64 (they query CPUID). */
+static __inline unsigned long __ifunc_resolve(unsigned long fn, const unsigned long *auxv)
+{
+	(void)auxv;
+	return ((unsigned long (*)(void))fn)();
+}
+
 #endif

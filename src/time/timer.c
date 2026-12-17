@@ -4,12 +4,15 @@
  * SIGEV_SIGNAL, SIGEV_NONE and SIGEV_THREAD_ID map directly onto the kernel
  * timer; timer_t holds the kernel timer id.
  *
- * SIGEV_THREAD gets a dedicated helper thread with every signal blocked.
- * The kernel timer targets that thread (SIGEV_THREAD_ID) with SIGCANCEL,
- * and the helper collects expirations synchronously with sigtimedwait,
- * calling the notification function for each.  Such timers are encoded as
- * the bitwise complement of the helper's thread pointer, which is always a
- * negative value and so cannot collide with a kernel id.
+ * SIGEV_THREAD gets a dedicated helper thread with every signal blocked
+ * except SIGSYNCCALL, which must stay deliverable: set*id (__synccall)
+ * waits for every listed thread to run its handler, and would wait
+ * forever for a thread that blocks it.  The kernel timer targets the
+ * helper (SIGEV_THREAD_ID) with SIGCANCEL, and the helper collects
+ * expirations synchronously with sigtimedwait, calling the notification
+ * function for each.  Such timers are encoded as the bitwise complement
+ * of the helper's thread pointer, which is always a negative value and so
+ * cannot collide with a kernel id.
  */
 #include <errno.h>
 #include <limits.h>
@@ -50,7 +53,8 @@ static void *helper_main(void *p)
 		if (a_load(&h->stop)) break;
 		if (si.si_code == SI_TIMER) h->fn(h->val);
 	}
-	__syscall(SYS_timer_delete, h->ktimer);
+	/* ktimer is -1 when the kernel timer was never created */
+	if (h->ktimer >= 0) __syscall(SYS_timer_delete, h->ktimer);
 	free(h);
 	return 0;
 }
@@ -84,8 +88,12 @@ int timer_create(clockid_t clk, struct sigevent *restrict sev, timer_t *restrict
 	else pthread_attr_init(&attr);
 	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 
+	/* The helper inherits this mask.  SIGSYNCCALL stays unblocked here
+	 * too: pthread_create waits for the thread-list lock, which a
+	 * __synccall may hold while waiting for this thread's handler. */
 	sigset_t old;
-	__block_all_sigs(&old);   /* the helper inherits a fully blocked mask */
+	unsigned long mask = ~0UL & ~(1UL << (SIGSYNCCALL - 1));
+	__syscall(SYS_rt_sigprocmask, SIG_BLOCK, &mask, &old, 8);
 	int e = pthread_create(&h->th, &attr, helper_main, h);
 	if (e) {
 		__restore_sigs(&old);
@@ -103,6 +111,9 @@ int timer_create(clockid_t clk, struct sigevent *restrict sev, timer_t *restrict
 	ksev.notify = SIGEV_THREAD_ID;
 	ksev.tid = td->tid;
 	if (__syscall_ret((unsigned long)__syscall(SYS_timer_create, clk, &ksev, &id)) < 0) {
+		/* h->ktimer is still 0 from calloc: a real timer id, maybe of
+		 * another timer, that the exiting helper must not delete */
+		h->ktimer = -1;
 		a_store(&h->stop, 1);
 		__syscall(SYS_tkill, td->tid, SIGCANCEL);
 		return -1;

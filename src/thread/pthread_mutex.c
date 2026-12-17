@@ -292,13 +292,14 @@ static void robust_del(struct pthread *self, pthread_mutex_t *m)
  * tid: the kernel passes it to the top waiter when the thread exits. */
 static void mark_owner_dead(pthread_mutex_t *m, int tid)
 {
+	int p = priv(m);
 	for (;;) {
 		int v = m->__lock;
 		if ((v & FUTEX_TID_MASK) != tid) return;
 		int pi_waiters = (m->__type & MT_PI) && (v & FUTEX_WAITERS);
 		int nv = pi_waiters ? v | FUTEX_OWNER_DIED : (v & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
 		if (a_cas(&m->__lock, v, nv) == v) {
-			if (!pi_waiters && (v & FUTEX_WAITERS)) __futex_wake(&m->__lock, 1, priv(m));
+			if (!pi_waiters && (v & FUTEX_WAITERS)) __futex_wake(&m->__lock, 1, p);
 			return;
 		}
 	}
@@ -376,6 +377,12 @@ static int pi_lock_word(pthread_mutex_t *m, int tid, clockid_t clk, const struct
 			return v ? EOWNERDEAD : 0;
 		}
 		long r;
+		if (at && !try) {
+			/* the kernel would reject a time before the Epoch with
+			 * EINVAL; it is a valid deadline that has passed */
+			if ((unsigned long)at->tv_nsec >= 1000000000UL) return EINVAL;
+			if (at->tv_sec < 0) return ETIMEDOUT;
+		}
 		if (try) {
 			/* only the kernel can take over a dead owner's word with
 			 * waiters; "held" comes back as EWOULDBLOCK (== EAGAIN) */
@@ -409,7 +416,20 @@ static int pi_lock_word(pthread_mutex_t *m, int tid, clockid_t clk, const struct
 			return 0;
 		case -EAGAIN:                   /* owner exiting or word changed */
 		case -EINTR:
+			continue;
 		case -ESRCH:
+			/* The owner is gone and the word still names it: a stalled
+			 * (non-robust) mutex nobody can unlock any more.  Retrying
+			 * would spin; sleep until the deadline passes, so a timed
+			 * lock ends with ETIMEDOUT and an untimed one blocks, as for
+			 * any mutex never released.  Sleep on a private word of our
+			 * own: a plain FUTEX_WAIT queued on the PI word would make
+			 * every other locker's FUTEX_LOCK_PI fail with EINVAL. */
+			{
+				int dummy = 0;
+				r = __timedwait(&dummy, 0, clk, at, 1, 0);
+			}
+			if (r == ETIMEDOUT || r == EINVAL) return (int)r;
 			continue;
 		default:
 			return (int)-r;          /* ETIMEDOUT, EINVAL, EDEADLK, ENOSYS, ... */
@@ -437,11 +457,16 @@ static int base_lock(pthread_mutex_t *m, struct pthread *self, clockid_t clk, co
 		self->robust.pending = (void *)&m->__next;
 	}
 	r = type & MT_PI ? pi_lock_word(m, tid, clk, at, try) : robust_lock_word(m, tid, clk, at, try);
+	/* EOWNERDEAD is for robust mutexes only.  The kernel can hand a
+	 * non-robust PI mutex over with FUTEX_OWNER_DIED when its owner exits
+	 * while a locker waits; the caller then simply owns it (marking it
+	 * inconsistent would make it unrecoverable at the next unlock). */
+	if (r == EOWNERDEAD && !(type & MT_ROBUST)) r = 0;
 	if (r == 0 || r == EOWNERDEAD) {
 		if (m->__type & MT_NOTRECOVERABLE) {
 			/* made unrecoverable while we waited: pass it on */
 			if (type & MT_PI) pi_unlock_word(m, tid);
-			else if (a_swap(&m->__lock, 0) & FUTEX_WAITERS) __futex_wake(&m->__lock, INT_MAX, priv(m));
+			else if (a_swap(&m->__lock, 0) & FUTEX_WAITERS) __futex_wake(&m->__lock, INT_MAX, !(type & MT_SHARED));
 			r = ENOTRECOVERABLE;
 		} else {
 			if (type & MT_ROBUST) robust_add(self, m);
@@ -453,11 +478,15 @@ static int base_lock(pthread_mutex_t *m, struct pthread *self, clockid_t clk, co
 	return r;
 }
 
+/* Nothing in the mutex may be read once the lock word is released: the
+ * next owner may destroy and free it at once (the reference-count pattern
+ * of the pthread_mutex_destroy rationale).  Everything needed afterwards
+ * comes from `type`, read while the mutex is still held. */
 static void base_unlock(pthread_mutex_t *m, struct pthread *self)
 {
-	int type = m->__type;
-	if (!tid_owned(m)) {
-		if (a_swap(&m->__lock, 0) == 2) __futex_wake(&m->__lock, 1, priv(m));
+	int type = m->__type, p = !(type & MT_SHARED);
+	if (!(type & (MT_ROBUST | MT_PI))) {
+		if (a_swap(&m->__lock, 0) == 2) __futex_wake(&m->__lock, 1, p);
 		return;
 	}
 	int unrecoverable = 0;
@@ -477,7 +506,7 @@ static void base_unlock(pthread_mutex_t *m, struct pthread *self)
 	} else {
 		int v = a_swap(&m->__lock, 0);
 		if ((v & FUTEX_WAITERS) || unrecoverable)
-			__futex_wake(&m->__lock, unrecoverable ? INT_MAX : 1, priv(m));
+			__futex_wake(&m->__lock, unrecoverable ? INT_MAX : 1, p);
 	}
 	if (type & MT_ROBUST) self->robust.pending = 0;
 }
@@ -562,16 +591,19 @@ hidden int __pthread_mutex_unlock_internal(pthread_mutex_t *m)
 		}
 	}
 	if (kind != PTHREAD_MUTEX_NORMAL && !tid_owned(m)) m->__owner = 0;
+	int ceil = m->__prio;               /* not readable after the release */
 	base_unlock(m, self);
-	if (type & MT_PP) pp_leave(self, m->__prio);
+	if (type & MT_PP) pp_leave(self, ceil);
 	return 0;
 }
 
 int pthread_mutex_unlock(pthread_mutex_t *m)
 {
-	/* normal mutexes: one exchange, a wake only if someone sleeps */
-	if (!(m->__type & MT_KIND)) {
-		if (a_swap(&m->__lock, 0) == 2) __futex_wake(&m->__lock, 1, priv(m));
+	/* normal mutexes: one exchange, a wake only if someone sleeps (the
+	 * private flag is taken first: see base_unlock) */
+	int type = m->__type;
+	if (!(type & MT_KIND)) {
+		if (a_swap(&m->__lock, 0) == 2) __futex_wake(&m->__lock, 1, !(type & MT_SHARED));
 		return 0;
 	}
 	return __pthread_mutex_unlock_internal(m);

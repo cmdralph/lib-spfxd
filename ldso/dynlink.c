@@ -17,7 +17,8 @@
  * Symbol resolution is immediate (no lazy binding), uses the GNU hash
  * table when present and the SysV one otherwise, and searches the global
  * scope in load order (program, preloads, dependencies) followed by the
- * requesting library's own dependency closure for RTLD_LOCAL objects.
+ * local scope of objects loaded by dlopen: the dependency closure of the
+ * object dlopen was called for.
  * Symbol versions are not matched; hidden (non-default) versioned
  * definitions are skipped.
  *
@@ -34,6 +35,17 @@
  *
  * dlclose never unmaps: objects stay loaded until exit (their destructors
  * run at exit).
+ *
+ * Locking: dl_lock (recursive) protects the object list and loading;
+ * dlopen runs initializers under init_lock instead (an initializer may call
+ * dlopen, or start threads that need dl_lock for dynamic TLS), so objects
+ * are initialized one thread at a time and dlopen returns only once its
+ * object's initializers have finished, whichever thread runs them.  An
+ * object already initialized takes no lock.  The objects loaded at startup
+ * are initialized without init_lock (only an initializer can start another
+ * thread, and it may wait for that thread's dlopen): each object is claimed
+ * atomically, so its initializers still run once, but a dlopen of a startup
+ * object whose initializers are running in another thread returns at once.
  */
 #include <dlfcn.h>
 #include <elf.h>
@@ -88,16 +100,20 @@ struct dso {
 	const char *soname;
 	char *rpath_orig, *runpath_orig;
 	char *origin;                    /* directory, for $ORIGIN */
-	unsigned char relocated, constructed, global, kernel_mapped, mark, dyn_tls;
+	unsigned char relocated, global, kernel_mapped, mark, dyn_tls;
+	unsigned char constructed;       /* CTOR_*; atomic */
 	int refcnt;
 	struct dso **deps;               /* direct DT_NEEDED dependencies */
 	size_t ndeps;
 	struct dso **closure;            /* self + all dependencies, BFS order */
 	size_t nclosure;
+	struct dso **scope;              /* local scope (dlopen'ed objects): */
+	size_t nscope;                   /* the closure of the dlopen root */
 	struct tls_module tls;
 	size_t tls_id;
 	size_t relro_start, relro_end;
 	struct dso *fini_next;
+	struct dso *init_next;           /* run_ctors' list of claimed objects */
 	size_t init_array_sz, fini_array_sz;
 	size_t preinit_array, preinit_array_sz;
 };
@@ -116,6 +132,7 @@ static int ldd_mode;
 static char **app_argv;
 static int app_argc;
 static pthread_mutex_t dl_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static pthread_mutex_t init_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
 struct r_debug _r_debug;
 void _dl_debug_state(void);
@@ -335,7 +352,9 @@ static size_t nmoved;
 hidden size_t __tlsdesc_static(size_t *), __tlsdesc_dynamic(size_t *);
 #endif
 
-static int do_relocs(struct dso *dso, const Elf64_Rela *rel, size_t size)
+/* irel: apply only the IRELATIVE relocations (a second pass, see
+ * reloc_dso); otherwise every relocation but those. */
+static int do_relocs(struct dso *dso, const Elf64_Rela *rel, size_t size, int irel)
 {
 	unsigned char *base = dso->base;
 	size_t n = size / sizeof *rel;
@@ -344,13 +363,14 @@ static int do_relocs(struct dso *dso, const Elf64_Rela *rel, size_t size)
 		uint32_t si = (uint32_t)ELF64_R_SYM(rel->r_info);
 		size_t *where = (size_t *)(base + rel->r_offset);
 		size_t addend = (size_t)rel->r_addend;
+		if (irel || type == REL_IRELATIVE) {
+			if (irel && type == REL_IRELATIVE)
+				*where = __ifunc_resolve((size_t)base + addend, __libc.auxv);
+			continue;
+		}
 		if (type == REL_NONE) continue;
 		if (type == REL_RELATIVE) {
 			*where = (size_t)base + addend;
-			continue;
-		}
-		if (type == REL_IRELATIVE) {
-			*where = ((size_t (*)(void))(base + addend))();
 			continue;
 		}
 		const Elf64_Sym *sym = si ? dso->syms + si : 0;
@@ -360,7 +380,7 @@ static int do_relocs(struct dso *dso, const Elf64_Rela *rel, size_t size)
 			if (ELF64_ST_BIND(sym->st_info) == STB_LOCAL) {
 				def = (struct symdef){ sym, dso };
 			} else {
-				def = find_sym(name, dso->closure, dso->nclosure,
+				def = find_sym(name, dso->scope, dso->nscope,
 				               type == REL_COPY ? dso : 0);
 				if (!def.sym && ELF64_ST_BIND(sym->st_info) != STB_WEAK) {
 					error("%s: symbol not found: %s", dso->name, name);
@@ -374,7 +394,7 @@ static int do_relocs(struct dso *dso, const Elf64_Rela *rel, size_t size)
 		if (def.sym) {
 			sv = (size_t)def.dso->base + def.sym->st_value;
 			if (ELF64_ST_TYPE(def.sym->st_info) == STT_GNU_IFUNC && type != REL_COPY)
-				sv = ((size_t (*)(void))sv)();
+				sv = __ifunc_resolve(sv, __libc.auxv);
 		}
 		switch (type) {
 		case REL_SYMBOLIC:
@@ -485,10 +505,14 @@ static int reloc_dso(struct dso *p)
 	if (p != &ldso) do_relr(p);
 	/* libc.so's RELATIVE relocations were applied in stage 1 and its RELR
 	 * data must not be adjusted twice; re-running RELA is idempotent */
-	if (p->dyn[DT_RELA] && do_relocs(p, (const void *)(p->base + p->dyn[DT_RELA]), p->dyn[DT_RELASZ]))
-		return -1;
-	if (p->dyn[DT_JMPREL] && do_relocs(p, (const void *)(p->base + p->dyn[DT_JMPREL]), p->dyn[DT_PLTRELSZ]))
-		return -1;
+	/* IRELATIVE last: a resolver may call other functions through the
+	 * object's GOT and PLT, which the other relocations fill in */
+	for (int irel = 0; irel < 2; irel++) {
+		if (p->dyn[DT_RELA] && do_relocs(p, (const void *)(p->base + p->dyn[DT_RELA]), p->dyn[DT_RELASZ], irel))
+			return -1;
+		if (p->dyn[DT_JMPREL] && do_relocs(p, (const void *)(p->base + p->dyn[DT_JMPREL]), p->dyn[DT_PLTRELSZ], irel))
+			return -1;
+	}
 	p->relocated = 1;
 	return 0;
 }
@@ -658,16 +682,17 @@ static struct dso *alloc_dso(const char *name)
 	return p;
 }
 
-static void set_origin(struct dso *p)
+/* $ORIGIN: the directory of `path`, the file p was loaded from */
+static void set_origin(struct dso *p, const char *path)
 {
-	const char *s = strrchr(p->name, '/');
+	const char *s = strrchr(path, '/');
 	if (!s) {
 		p->origin = strdup(".");
 	} else {
-		size_t n = (size_t)(s - p->name);
+		size_t n = (size_t)(s - path);
 		p->origin = malloc(n + 2);
 		if (p->origin) {
-			memcpy(p->origin, p->name, n ? n : 1);
+			memcpy(p->origin, path, n ? n : 1);
 			p->origin[n ? n : 1] = 0;
 		}
 	}
@@ -678,7 +703,7 @@ static char *expand_origin(const char *path, struct dso *p)
 {
 	if (!strchr(path, '$')) return strdup(path);
 	if (__libc.secure) return 0;
-	if (!p->origin) set_origin(p);
+	if (!p->origin) set_origin(p, p->name);
 	if (!p->origin) return 0;
 	size_t ol = strlen(p->origin), n = strlen(path) + 1;
 	for (const char *s = path; (s = strchr(s, '$')); s++) n += ol;
@@ -727,7 +752,7 @@ static int is_libc_name(const char *s)
 	static const char *const names[] = {
 		"libc.so", "libc.so.6", "libm.so", "libm.so.6", "libpthread.so", "libpthread.so.0",
 		"libdl.so", "libdl.so.2", "librt.so", "librt.so.1", "libutil.so", "libutil.so.1",
-		"libxnet.so", "libresolv.so", "libresolv.so.2", "libcrypt.so", "ld-linux-x86-64.so.2",
+		"libxnet.so", "libresolv.so", "libresolv.so.2", "libcrypt.so", LDSO_GLIBC_NAME,
 	};
 	for (size_t i = 0; i < ARRAY_SIZE(names); i++)
 		if (!strcmp(s, names[i])) return 1;
@@ -829,8 +854,10 @@ static struct dso *load_library(const char *name, struct dso *needed_by)
 		return 0;
 	}
 	decode_dyn(p);
-	if (p->soname && is_libc_name(p->soname) && strcmp(p->soname, "libc.so")) {
-		/* another C library (e.g. glibc's libc.so.6) requested by path */
+	if (p->soname && is_libc_name(p->soname)) {
+		/* a C library requested by path: another one (e.g. glibc's
+		 * libc.so.6), or lib-spfxd's own libc.so under a name that
+		 * the file identity check above could not match */
 		munmap(p->map, p->map_len);
 		free(p);
 		return &ldso;
@@ -1001,11 +1028,23 @@ void __tls_thread_exit(struct pthread *self)
 
 /* ----------------------------------------------------- constructors */
 
-static void run_ctors(struct dso *p)
+enum { CTOR_NONE, CTOR_RUNNING, CTOR_DONE };
+
+/* Runs the initializers of p, after those of its dependencies, unless a
+ * thread already claimed it.  An object is claimed before its initializers
+ * run, so that dependency cycles and initializers that dlopen their own
+ * object terminate.  Claimed objects are pushed on *claimed; ctors_done
+ * marks them done once the outermost call has returned, so that no member
+ * of a dependency cycle reads as done before all of them are. */
+static void run_ctors(struct dso *p, struct dso **claimed)
 {
-	if (p->constructed) return;
-	p->constructed = 1;
-	for (size_t i = 0; i < p->ndeps; i++) run_ctors(p->deps[i]);
+	unsigned char st = CTOR_NONE;
+	if (!__atomic_compare_exchange_n(&p->constructed, &st, CTOR_RUNNING, 0,
+	                                 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+		return;
+	p->init_next = *claimed;
+	*claimed = p;
+	for (size_t i = 0; i < p->ndeps; i++) run_ctors(p->deps[i], claimed);
 	if (p == head || p == &ldso) return;     /* the program's run from crt1 */
 	char **envp = __environ;
 	if (p->dyn[DT_INIT]) ((void (*)(void))(p->base + p->dyn[DT_INIT]))();
@@ -1014,27 +1053,55 @@ static void run_ctors(struct dso *p)
 		for (size_t i = 0; i < p->init_array_sz / sizeof *f; i++) f[i](app_argc, app_argv, envp);
 	}
 	if (p->dyn[DT_FINI] || p->dyn[DT_FINI_ARRAY]) {
-		p->fini_next = fini_head;
-		fini_head = p;
+		/* published complete: exit may walk the list without the lock;
+		 * startup initializers push without init_lock */
+		struct dso *f = __atomic_load_n(&fini_head, __ATOMIC_RELAXED);
+		do p->fini_next = f;
+		while (!__atomic_compare_exchange_n(&fini_head, &f, p, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 	}
+}
+
+static void ctors_done(struct dso *claimed)
+{
+	while (claimed) {
+		struct dso *next = claimed->init_next;
+		__atomic_store_n(&claimed->constructed, CTOR_DONE, __ATOMIC_RELEASE);
+		claimed = next;
+	}
+}
+
+/* Initialize p and its dependencies (waits for another thread doing so). */
+static void construct(struct dso *p)
+{
+	if (__atomic_load_n(&p->constructed, __ATOMIC_ACQUIRE) == CTOR_DONE) return;
+	struct dso *claimed = 0;
+	pthread_mutex_lock(&init_lock);
+	run_ctors(p, &claimed);
+	ctors_done(claimed);
+	pthread_mutex_unlock(&init_lock);
 }
 
 void __libc_exit_fini(void)
 {
-	for (struct dso *p = fini_head; p; p = p->fini_next) {
+	/* not under init_lock: a thread blocked in an initializer must not
+	 * keep the process from exiting */
+	struct dso *p = __atomic_exchange_n(&fini_head, (struct dso *)0, __ATOMIC_ACQUIRE);
+	for (; p; p = p->fini_next) {
 		if (p->dyn[DT_FINI_ARRAY]) {
 			void (**f)(void) = (void *)(p->base + p->dyn[DT_FINI_ARRAY]);
 			for (size_t n = p->fini_array_sz / sizeof *f; n; n--) f[n - 1]();
 		}
 		if (p->dyn[DT_FINI]) ((void (*)(void))(p->base + p->dyn[DT_FINI]))();
 	}
-	fini_head = 0;
 }
 
 void __ldso_atfork(int who)
 {
 	if (who < 0) pthread_mutex_lock(&dl_lock);
-	else if (who > 0) dl_lock = (pthread_mutex_t)PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+	else if (who > 0) {
+		dl_lock = (pthread_mutex_t)PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+		init_lock = (pthread_mutex_t)PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+	}
 	else pthread_mutex_unlock(&dl_lock);
 }
 
@@ -1129,13 +1196,14 @@ _Noreturn void __dls3(size_t *sp)
 	ldso.global = 1;
 	ldso.relocated = 0;
 
-	size_t aux_phdr = 0, aux_phnum = 0, aux_phent = 0, aux_entry = 0;
+	size_t aux_phdr = 0, aux_phnum = 0, aux_phent = 0, aux_entry = 0, aux_execfn = 0;
 	size_t *aux_phdr_p = 0, *aux_phnum_p = 0, *aux_entry_p = 0;
 	for (size_t *a = auxv; a[0]; a += 2) {
 		if (a[0] == AT_PHDR) { aux_phdr = a[1]; aux_phdr_p = a + 1; }
 		else if (a[0] == AT_PHNUM) { aux_phnum = a[1]; aux_phnum_p = a + 1; }
 		else if (a[0] == AT_PHENT) aux_phent = a[1];
 		else if (a[0] == AT_ENTRY) { aux_entry = a[1]; aux_entry_p = a + 1; }
+		else if (a[0] == AT_EXECFN) aux_execfn = a[1];
 	}
 
 	if (!__libc.secure) {
@@ -1171,6 +1239,22 @@ _Noreturn void __dls3(size_t *sp)
 		ldso.shortname = strrchr(ldso.name, '/') ? strrchr(ldso.name, '/') + 1 : ldso.name;
 		app->name = (char *)argv0;
 		app->shortname = b0;
+		/* the program's file: its identity (so that dlopen by path finds
+		 * it) and its directory for $ORIGIN, which argv[0] need not name
+		 * (a PATH search, or any string the parent chose) */
+		struct stat st;
+		if (!stat("/proc/self/exe", &st)) {
+			app->dev = st.st_dev;
+			app->ino = st.st_ino;
+		}
+		char exe[PATH_MAX];
+		ssize_t l = readlink("/proc/self/exe", exe, sizeof exe - 1);
+		if (l > 0) {
+			exe[l] = 0;
+			set_origin(app, exe);
+		} else if (aux_execfn) {
+			set_origin(app, (const char *)aux_execfn);
+		}
 	} else {
 		/* invoked directly: libc.so [--list] [--library-path P] prog args */
 		int k = 1;
@@ -1207,6 +1291,11 @@ _Noreturn void __dls3(size_t *sp)
 		/* entry point from the file header */
 		Elf64_Ehdr hdr;
 		if (pread(fd, &hdr, sizeof hdr, 0) != sizeof hdr) startup_fail("cannot read program header");
+		struct stat st;
+		if (!fstat(fd, &st)) {
+			app->dev = st.st_dev;
+			app->ino = st.st_ino;
+		}
 		close(fd);
 		aux_entry = (size_t)app->base + hdr.e_entry;
 		/* make the auxiliary vector describe the program */
@@ -1226,6 +1315,13 @@ _Noreturn void __dls3(size_t *sp)
 	app_argc = argc;
 	app_argv = argv;
 	app->global = 1;
+	/* libc.so's own file identity: dlopen of any other path naming it
+	 * (a symbolic link, "..") must find this copy */
+	struct stat lst;
+	if (strchr(ldso.name, '/') && !stat(ldso.name, &lst)) {
+		ldso.dev = lst.st_dev;
+		ldso.ino = lst.st_ino;
+	}
 	scan_phdrs(app);
 	if (!app->dynv) startup_fail("program has no dynamic section");
 	decode_dyn(app);
@@ -1305,8 +1401,22 @@ _Noreturn void __dls3(size_t *sp)
 	__libc.initialized = 1;
 	runtime = 1;
 
-	/* constructors of the libraries (the program's own run from crt1) */
-	run_ctors(app);
+	/* the program's DT_PREINIT_ARRAY first, before every other object's
+	 * initializers (gABI; crt1 leaves it to us in dynamic programs) */
+	if (app->preinit_array) {
+		void (**f)(int, char **, char **) = (void *)(app->base + app->preinit_array);
+		for (i = 0; i < app->preinit_array_sz / sizeof *f; i++) f[i](app_argc, app_argv, __environ);
+	}
+	/* constructors of every object loaded at startup, LD_PRELOAD ones
+	 * included (they are nobody's dependency): in reverse load order,
+	 * each after its dependencies (the program's own run from crt1).
+	 * Not under init_lock: an initializer may start a thread that calls
+	 * dlopen and wait for it (objects are claimed atomically instead). */
+	for (struct dso *p = tail; p; p = p->prev) {
+		struct dso *claimed = 0;
+		run_ctors(p, &claimed);
+		ctors_done(claimed);
+	}
 
 	errno = 0;
 	jump_to_entry(aux_entry, sp);
@@ -1346,7 +1456,8 @@ static void promote_global(struct dso *p)
 	for (size_t i = 0; i < p->nclosure; i++) p->closure[i]->global = 1;
 }
 
-void *dlopen(const char *file, int mode)
+/* ra: an address in the caller, whose DT_RPATH/DT_RUNPATH apply */
+static void *do_dlopen(const char *file, int mode, void *ra)
 {
 	if (!file) return head;
 	pthread_mutex_lock(&dl_lock);
@@ -1363,10 +1474,12 @@ void *dlopen(const char *file, int mode)
 			p->refcnt++;
 		}
 		pthread_mutex_unlock(&dl_lock);
+		if (p) construct(p);
 		return p;
 	}
 
-	p = load_library(file, head);
+	struct dso *caller = addr2dso((size_t)ra);
+	p = load_library(file, caller ? caller : head);
 	if (!p) {
 		__dl_seterr("%s: %s", file, strerror(errno));
 		pthread_mutex_unlock(&dl_lock);
@@ -1382,15 +1495,17 @@ void *dlopen(const char *file, int mode)
 		p->refcnt++;
 		if (mode & RTLD_GLOBAL) promote_global(p);
 		pthread_mutex_unlock(&dl_lock);
+		/* it may still be being initialized by another thread */
+		construct(p);
 		return p;
 	}
 	if (load_deps(p) < 0 || make_closure(p) < 0) goto fail;
 	for (struct dso *q = orig_tail->next; q; q = q->next) {
-		if (q != p) {
-			/* new dependencies resolve within the opened object's scope */
-			q->closure = p->closure;
-			q->nclosure = p->nclosure;
-		}
+		/* new objects resolve within the opened object's closure; a new
+		 * dependency keeps no closure of its own, so that a later
+		 * dlopen of it builds its own as a handle */
+		q->scope = p->closure;
+		q->nscope = p->nclosure;
 		if (tls_register(q, 1) < 0) {
 			__dl_seterr("out of memory");
 			goto fail;
@@ -1409,7 +1524,7 @@ void *dlopen(const char *file, int mode)
 	dl_adds++;
 	pthread_mutex_unlock(&dl_lock);
 
-	run_ctors(p);
+	construct(p);
 	return p;
 
 fail:
@@ -1433,6 +1548,11 @@ fail:
 	return 0;
 }
 
+void *dlopen(const char *file, int mode)
+{
+	return do_dlopen(file, mode, __builtin_return_address(0));
+}
+
 int dlclose(void *h)
 {
 	pthread_mutex_lock(&dl_lock);
@@ -1453,8 +1573,35 @@ static void *sym_addr(struct symdef def)
 		size_t ti[2] = { def.dso->tls_id, def.sym->st_value - TLS_DTV_OFFSET };
 		return __tls_get_addr(ti);
 	}
-	if (ELF64_ST_TYPE(def.sym->st_info) == STT_GNU_IFUNC) return (void *)((size_t (*)(void))v)();
+	if (ELF64_ST_TYPE(def.sym->st_info) == STT_GNU_IFUNC) return (void *)__ifunc_resolve(v, __libc.auxv);
 	return (void *)v;
+}
+
+/* RTLD_NEXT: the first definition after the caller in the caller's own
+ * lookup order.  For an object loaded by dlopen that is its local scope
+ * (the dependency closure of the object dlopen was called for, which
+ * holds the libraries it was linked with); for the objects loaded at
+ * startup, the global scope in load order, so that RTLD_LOCAL objects
+ * stay invisible. */
+static struct symdef find_next(const char *s, struct dso *caller)
+{
+	uint32_t gh = gnu_hash(s), sh = 0;
+	int have_sh = 0;
+	if (caller->scope) {
+		size_t i = 0;
+		while (i < caller->nscope && caller->scope[i] != caller) i++;
+		for (i++; i < caller->nscope; i++) {
+			const Elf64_Sym *sym = lookup_in(caller->scope[i], s, gh, &sh, &have_sh);
+			if (sym) return (struct symdef){ sym, caller->scope[i] };
+		}
+		return (struct symdef){ 0, 0 };
+	}
+	for (struct dso *d = caller->next; d; d = d->next) {
+		if (!d->global) continue;
+		const Elf64_Sym *sym = lookup_in(d, s, gh, &sh, &have_sh);
+		if (sym) return (struct symdef){ sym, d };
+	}
+	return (struct symdef){ 0, 0 };
 }
 
 static void *do_dlsym(void *h, const char *s, void *ra)
@@ -1465,14 +1612,7 @@ static void *do_dlsym(void *h, const char *s, void *ra)
 		def = find_sym(s, 0, 0, 0);
 	} else if (h == RTLD_NEXT) {
 		struct dso *caller = addr2dso((size_t)ra);
-		if (!caller) caller = head;
-		def.sym = 0;
-		uint32_t gh = gnu_hash(s), sh = 0;
-		int have_sh = 0;
-		for (struct dso *d = caller->next; d && !def.sym; d = d->next) {
-			const Elf64_Sym *sym = lookup_in(d, s, gh, &sh, &have_sh);
-			if (sym) def = (struct symdef){ sym, d };
-		}
+		def = find_next(s, caller ? caller : head);
 	} else if (valid_handle(h) || h == &ldso) {
 		struct dso *p = h;
 		def = p->closure ? find_sym_list(s, p->closure, p->nclosure) : find_sym_list(s, &p, 1);

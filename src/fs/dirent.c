@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <stdint.h>
+#include <sys/stat.h>
 #include "lock.h"
 
 #define DIRBUF 4096
@@ -37,6 +38,13 @@ DIR *fdopendir(int fd)
 	}
 	if (fl & O_PATH) {
 		errno = EBADF;
+		return 0;
+	}
+	/* validate before touching the descriptor's flags */
+	struct stat st;
+	if (fstat(fd, &st)) return 0;
+	if (!S_ISDIR(st.st_mode)) {
+		errno = ENOTDIR;
 		return 0;
 	}
 	DIR *d = calloc(1, sizeof *d);
@@ -147,8 +155,14 @@ int scandir(const char *path, struct dirent ***res,
 	int saved = errno, fail = 0;
 	if (!d) return -1;
 
-	errno = 0;
-	while ((de = readdir(d))) {
+	/* errno tells a readdir error from the end of the directory; clear it
+	 * before every call, as sel() or malloc may leave it set */
+	for (;;) {
+		errno = 0;
+		if (!(de = readdir(d))) {
+			fail = errno;
+			break;
+		}
 		if (sel && !sel(de)) continue;
 		if (cnt >= cap) {
 			cap = cap ? 2 * cap : 32;
@@ -166,7 +180,6 @@ int scandir(const char *path, struct dirent ***res,
 		}
 		memcpy(names[cnt++], de, de->d_reclen);
 	}
-	if (!fail) fail = errno;
 	closedir(d);
 	if (fail) {
 		while (cnt--) free(names[cnt]);

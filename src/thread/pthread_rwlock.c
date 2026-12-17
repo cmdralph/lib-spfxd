@@ -119,12 +119,15 @@ int pthread_rwlock_clockwrlock(pthread_rwlock_t *restrict rw, clockid_t clk, con
 
 int pthread_rwlock_unlock(pthread_rwlock_t *rw)
 {
+	/* read before the release: afterwards the lock may already have
+	 * been destroyed and freed by its next user */
+	int priv = !rw->__shared;
 	for (;;) {
 		int v = rw->__lock, n = v & RW_WRITER, nv;
 		if (!n) return EPERM;
 		nv = (n == RW_WRITER || n == 1) ? 0 : v - 1;
 		if (a_cas(&rw->__lock, v, nv) == v) {
-			if (!nv && (v & RW_WAIT)) __futex_wake(&rw->__lock, INT_MAX, !rw->__shared);
+			if (!nv && (v & RW_WAIT)) __futex_wake(&rw->__lock, INT_MAX, priv);
 			return 0;
 		}
 	}

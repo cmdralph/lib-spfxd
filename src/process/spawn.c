@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "pthread_impl.h"
+#include "spawn_impl.h"
 
 
 enum { FA_CLOSE, FA_DUP2, FA_OPEN, FA_CHDIR, FA_FCHDIR };
@@ -128,46 +129,73 @@ fail:
 
 static int spawn(pid_t *restrict res, const char *restrict path,
 	const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *restrict attr,
-	char *const argv[restrict], char *const envp[restrict], int use_path)
+	char *const argv[restrict], char *const envp[restrict], int use_path,
+	int *exec_failed)
 {
 	struct spawn_args a = { path, argv, envp, fa, attr, { { 0 } }, use_path, 0 };
-	size_t stack_size = 65536;
+	size_t page = __libc.page_size, argc = 0;
 	int saved_errno = errno;
-	unsigned char *stack = mmap(0, stack_size, PROT_READ | PROT_WRITE,
+
+	/* The child runs on this stack in the parent's address space.  Its
+	 * deepest user is execvpe's script fallback, which builds an argv of
+	 * argc + 3 pointers on the stack, so the size follows argc; the
+	 * PROT_NONE page below stops anything deeper from reaching the
+	 * parent's memory. */
+	if (argv) while (argv[argc]) argc++;
+	size_t stack_size = (65536 + (argc + 3) * sizeof(char *) + page - 1) & -page;
+	size_t map_size = page + stack_size;
+	unsigned char *map = mmap(0, map_size, PROT_READ | PROT_WRITE,
 		MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
-	if (stack == MAP_FAILED) return EAGAIN;
+	if (map != MAP_FAILED && mprotect(map, page, PROT_NONE)) {
+		munmap(map, map_size);
+		map = MAP_FAILED;
+	}
+	if (map == MAP_FAILED) {
+		errno = saved_errno;
+		return EAGAIN;
+	}
 
 	int cs;
 	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
 	__block_all_sigs(&a.oldmask);
-	int pid = __clone(child, stack + stack_size, CLONE_VM | CLONE_VFORK | SIGCHLD, &a);
+	int pid = __clone(child, map + map_size, CLONE_VM | CLONE_VFORK | SIGCHLD, &a);
 	__restore_sigs(&a.oldmask);
 	pthread_setcancelstate(cs, 0);
-	munmap(stack, stack_size);
+	munmap(map, map_size);
 	errno = saved_errno;
 
 	if (pid < 0) return -pid;
 	if (a.err) {
+		/* the child existed and failed before or in exec */
 		int st;
 		__syscall(SYS_wait4, pid, &st, 0, 0);
+		if (exec_failed) *exec_failed = 1;
 		return a.err;
 	}
 	if (res) *res = pid;
 	return 0;
 }
 
+hidden int __posix_spawn_child_err(pid_t *restrict res, const char *restrict path,
+	const posix_spawnattr_t *restrict attr, char *const argv[restrict],
+	char *const envp[restrict], int *exec_failed)
+{
+	*exec_failed = 0;
+	return spawn(res, path, 0, attr, argv, envp, 0, exec_failed);
+}
+
 int posix_spawn(pid_t *restrict res, const char *restrict path,
 	const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *restrict attr,
 	char *const argv[restrict], char *const envp[restrict])
 {
-	return spawn(res, path, fa, attr, argv, envp, 0);
+	return spawn(res, path, fa, attr, argv, envp, 0, 0);
 }
 
 int posix_spawnp(pid_t *restrict res, const char *restrict file,
 	const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *restrict attr,
 	char *const argv[restrict], char *const envp[restrict])
 {
-	return spawn(res, file, fa, attr, argv, envp, 1);
+	return spawn(res, file, fa, attr, argv, envp, 1, 0);
 }
 
 /* ---- attributes ---- */

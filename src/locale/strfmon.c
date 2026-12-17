@@ -32,8 +32,12 @@
  * character, and a
  * non-negative value formatted with a left precision is preceded by
  * spaces as wide as the negative sign that would precede it, so columns
- * of values align.  The C/POSIX locale defines no monetary data: values
- * print with '.' as the radix character, no symbol and no grouping.
+ * of values align.  Width and precisions have no limit other than the
+ * buffer size n.  An infinity or NaN prints as "inf" or "nan" in place of
+ * the whole quantity (no grouping, radix character or fraction), with the
+ * sign and symbol placed as for a number.  The C/POSIX locale defines no
+ * monetary data: values print with '.' as the radix character, no symbol
+ * and no grouping.
  */
 #include <errno.h>
 #include <limits.h>
@@ -41,20 +45,67 @@
 #include <monetary.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "locale_impl.h"
 
-#define FIELD 2048
-
+/* A growable output buffer that starts in caller-provided storage.  Its
+ * size never exceeds max (the caller's n): beyond that the result cannot
+ * fit, and err becomes E2BIG; an allocation failure gives ENOMEM. */
 struct buf {
 	char *s;
-	size_t n, cap;
+	size_t n, cap, max;
+	int heap, err;
 };
 
 static void add(struct buf *b, const char *s, size_t l)
 {
-	if (b->n <= b->cap && l <= b->cap - b->n) memcpy(b->s + b->n, s, l);
+	if (b->err) return;
+	if (l > b->max - b->n) {
+		b->err = E2BIG;
+		return;
+	}
+	if (l > b->cap - b->n) {
+		size_t nc = b->cap;
+		while (nc - b->n < l) nc = nc > SIZE_MAX / 2 ? SIZE_MAX : nc * 2;
+		char *t = b->heap ? realloc(b->s, nc) : malloc(nc);
+		if (!t) {
+			b->err = ENOMEM;
+			return;
+		}
+		if (!b->heap) memcpy(t, b->s, b->n);
+		b->s = t;
+		b->cap = nc;
+		b->heap = 1;
+	}
+	memcpy(b->s + b->n, s, l);
 	b->n += l;
+}
+
+static void addn(struct buf *b, char c, size_t k)
+{
+	char chunk[64];
+	memset(chunk, c, sizeof chunk);
+	for (; k && !b->err; k -= k < sizeof chunk ? k : sizeof chunk)
+		add(b, chunk, k < sizeof chunk ? k : sizeof chunk);
+}
+
+static void buf_free(struct buf *b)
+{
+	if (b->heap) free(b->s);
+}
+
+/* Parse a decimal number, saturating at INT_MAX (which then cannot fit). */
+static int getnum(const char **pp)
+{
+	const char *p = *pp;
+	int v = 0;
+	for (; *p >= '0' && *p <= '9'; p++) {
+		int d = *p - '0';
+		v = v > (INT_MAX - d) / 10 ? INT_MAX : v * 10 + d;
+	}
+	*pp = p;
+	return v;
 }
 
 static void adds(struct buf *b, const char *s)
@@ -79,34 +130,66 @@ static int boundary(const char *g, long k)
 	return last && (k - acc) % last == 0;
 }
 
-/* Format one value; returns the bytes appended to out, or -1 (E2BIG). */
-static int format_value(struct buf *out, const struct __spfxd_lc_monetary *m, double v,
+/* Format one value into out (out->err reports E2BIG or ENOMEM). */
+static void format_value(struct buf *out, const struct __spfxd_lc_monetary *m, double v,
 	char conv, char fill, int nogroup, int paren, int nosym, int lp, int rp)
 {
-	char num[512], symbuf[8];
+	char symbuf[8], nsmall[128], vsmall[256];
 	int neg = signbit(v) && v != 0;
+	if (isnan(v)) neg = signbit(v);
 
-	/* digits, rounded as printf rounds */
+	/* digits, rounded as printf rounds; an infinity or NaN is the whole
+	 * quantity, without grouping, radix character or fraction */
 	if (rp < 0) {
 		int fd = conv == 'i' ? m->int_frac_digits : m->frac_digits;
 		rp = fd == CHAR_MAX || fd < 0 ? 2 : fd;
 	}
-	if (rp > 100) rp = 100;
-	snprintf(num, sizeof num, "%.*f", rp, fabs(v));
-	size_t ilen = 0;
-	while (num[ilen] >= '0' && num[ilen] <= '9') ilen++;
-	if (ilen == 1 && num[0] == '0' && neg) {
-		/* -0.001 rounded to "0.00" is not negative */
-		int nz = 0;
-		for (const char *p = num + ilen; *p; p++) nz |= *p > '0' && *p <= '9';
-		if (!nz) neg = 0;
+	int finite = isfinite(v);
+	/* a fraction or left precision as long as the output cannot fit */
+	if ((finite && (size_t)rp >= out->max) || (lp > 0 && (size_t)lp >= out->max)) {
+		out->err = E2BIG;
+		return;
 	}
+	struct buf N = { nsmall, 0, sizeof nsmall, SIZE_MAX, 0, 0 };
+	size_t ilen;
+	int rpw = rp;      /* fraction width a finite value would have */
+	if (!finite) {
+		adds(&N, isnan(v) ? "nan" : "inf");
+		ilen = N.n;
+		rp = 0;
+	} else {
+		int nl = snprintf(nsmall, sizeof nsmall, "%.*f", rp, fabs(v));
+		if (nl < 0) {
+			out->err = E2BIG;
+			return;
+		}
+		if ((size_t)nl >= sizeof nsmall) {
+			if (!(N.s = malloc((size_t)nl + 1))) {
+				out->err = ENOMEM;
+				return;
+			}
+			N.heap = 1;
+			N.cap = (size_t)nl + 1;
+			snprintf(N.s, N.cap, "%.*f", rp, fabs(v));
+		}
+		N.n = (size_t)nl;
+		ilen = 0;
+		while (N.s[ilen] >= '0' && N.s[ilen] <= '9') ilen++;
+		if (ilen == 1 && N.s[0] == '0' && neg) {
+			/* -0.001 rounded to "0.00" is not negative */
+			int nz = 0;
+			for (size_t i = ilen; i < N.n; i++) nz |= N.s[i] > '0' && N.s[i] <= '9';
+			if (!nz) neg = 0;
+		}
+	}
+	const char *num = N.s;
 
 	/* the number: fill, grouped integer digits, radix, fraction */
-	char vbuf[FIELD];
-	struct buf V = { vbuf, 0, sizeof vbuf };
+	struct buf V = { vsmall, 0, sizeof vsmall, out->max, 0, 0 };
 	const char *sep = m->mon_thousands_sep, *grp = m->mon_grouping;
-	int group = !nogroup && *sep && *grp && *grp != CHAR_MAX;
+	const char *radix = *m->mon_decimal_point ? m->mon_decimal_point : ".";
+	int grouping = !nogroup && *sep && *grp && *grp != CHAR_MAX;
+	int group = finite && grouping;
 	/* fill to the width of lp grouped digits; each separator position
 	 * counts as one fill character (glibc) */
 	long nfill = lp - (long)ilen;
@@ -114,16 +197,30 @@ static int format_value(struct buf *out, const struct __spfxd_lc_monetary *m, do
 		for (long k = 1; k < lp; k++) nfill += boundary(grp, k);
 		for (long k = 1; k < (long)ilen; k++) nfill -= boundary(grp, k);
 	}
-	for (long k = 0; k < nfill && V.n < 600; k++) add(&V, &fill, 1);
+	if (!finite && lp >= 0) {
+		/* "inf"/"nan" is right-aligned, with spaces, in the column a
+		 * finite value would take: lp digits, their separators, and
+		 * the radix character and fraction (glibc) */
+		if (grouping)
+			for (long k = 1; k < lp; k++) nfill += boundary(grp, k);
+		if (rpw > 0) nfill += (long)strlen(radix) + rpw;
+		fill = ' ';
+	}
+	if (nfill > 0) addn(&V, fill, (size_t)nfill);
 	for (size_t i = 0; i < ilen; i++) {
 		if (group && i && boundary(grp, (long)(ilen - i))) adds(&V, sep);
 		add(&V, num + i, 1);
 	}
 	if (rp > 0) {
-		adds(&V, *m->mon_decimal_point ? m->mon_decimal_point : ".");
-		adds(&V, num + ilen + 1);
+		adds(&V, radix);
+		add(&V, num + ilen + 1, N.n - ilen - 1);
 	}
-	if (V.n > V.cap) return -1;
+	buf_free(&N);
+	if (V.err) {
+		out->err = V.err;
+		buf_free(&V);
+		return;
+	}
 
 	/* symbol, sign and their positions */
 	const char *sym = m->currency_symbol;
@@ -162,7 +259,6 @@ static int format_value(struct buf *out, const struct __spfxd_lc_monetary *m, do
 			align = strlen(ns);
 	}
 
-	size_t start = out->n;
 	for (size_t k = 0; k < align; k++) add(out, " ", 1);
 	const char *s1 = sp == 1 ? " " : "", *s2 = sp == 2 ? " " : "";
 	if (posn == 0) {
@@ -197,7 +293,7 @@ static int format_value(struct buf *out, const struct __spfxd_lc_monetary *m, do
 			break;
 		}
 	}
-	return (int)(out->n - start);
+	buf_free(&V);
 }
 
 static ssize_t vstrfmon(char *restrict s, size_t n, const struct __spfxd_locale *L,
@@ -228,34 +324,34 @@ static ssize_t vstrfmon(char *restrict s, size_t n, const struct __spfxd_locale 
 			if (*p == '-') { left = 1; continue; }
 			break;
 		}
-		long width = 0;
-		int lp = -1, rp = -1;
-		while (*p >= '0' && *p <= '9')
-			if ((width = width * 10 + (*p++ - '0')) > FIELD) width = FIELD;
+		int width = getnum(&p), lp = -1, rp = -1;
 		if (*p == '#') {
-			lp = 0;
-			for (p++; *p >= '0' && *p <= '9'; p++)
-				if ((lp = lp * 10 + (*p - '0')) > 300) lp = 300;
+			p++;
+			lp = getnum(&p);
 		}
 		if (*p == '.') {
-			rp = 0;
-			for (p++; *p >= '0' && *p <= '9'; p++)
-				if ((rp = rp * 10 + (*p - '0')) > 100) rp = 100;
+			p++;
+			rp = getnum(&p);
 		}
 		if (*p != 'i' && *p != 'n') {
 			errno = EINVAL;
 			return -1;
 		}
 		double v = va_arg(ap, double);
-		char field[FIELD];
-		struct buf F = { field, 0, sizeof field };
-		int fl = format_value(&F, m, v, *p, fill, nogroup, paren, nosym, lp, rp);
-		if (fl < 0 || F.n > F.cap) goto big;
+		char field[256];
+		struct buf F = { field, 0, sizeof field, n - o, 0, 0 };
+		format_value(&F, m, v, *p, fill, nogroup, paren, nosym, lp, rp);
 		size_t pad = (size_t)width > F.n ? (size_t)width - F.n : 0;
-		if (o + F.n + pad + 1 > n) goto big;
+		if (F.err || pad >= n - o - F.n) {
+			int e = F.err ? F.err : E2BIG;
+			buf_free(&F);
+			errno = e;
+			return -1;
+		}
 		if (!left) { memset(s + o, ' ', pad); o += pad; }
-		memcpy(s + o, field, F.n);
+		memcpy(s + o, F.s, F.n);
 		o += F.n;
+		buf_free(&F);
 		if (left) { memset(s + o, ' ', pad); o += pad; }
 	}
 	if (o >= n) goto big;

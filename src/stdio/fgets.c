@@ -10,6 +10,10 @@ char *fgets(char *restrict s, int n, FILE *restrict f)
 	if (n <= 0) return 0;
 	FLOCK(f);
 	if (!f->mode) f->mode = -1;
+	/* fail only for an error during this call, not for one left over in
+	 * the stream's error indicator */
+	unsigned olderr = f->flags & F_ERR;
+	f->flags &= ~F_ERR;
 	size_t room = (size_t)n - 1;
 	while (room) {
 		if (f->rpos != f->rend) {
@@ -31,6 +35,7 @@ char *fgets(char *restrict s, int n, FILE *restrict f)
 		if (c == '\n') break;
 	}
 	int err = (f->flags & F_ERR) && c == EOF;
+	f->flags |= olderr;
 	FUNLOCK(f);
 	if ((p == s && n > 1) || err) return 0;
 	*p = 0;

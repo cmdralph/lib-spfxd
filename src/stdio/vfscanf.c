@@ -12,6 +12,14 @@
  * converted with the strtol/strtod machinery.  As C11 7.21.6.2p9 requires,
  * an input item that is only the prefix of a numeral ("1.5e", "0x", "-")
  * is consumed and the directive fails.
+ *
+ * Conversions that produce wide characters (%lc %ls %l[), and every
+ * c/s/[ conversion of the wide engine that the fwscanf family runs, read
+ * whole multibyte characters: their field width counts characters, and a
+ * character never straddles the end of a field.  In the wide engine %n
+ * counts characters too, literal format characters are matched as whole
+ * characters, white space is iswspace, and the %[ scanset is a set of wide
+ * characters.
  */
 #include <ctype.h>
 #include <errno.h>
@@ -32,6 +40,7 @@ struct in {
 	FILE *f;
 	long long count;   /* characters consumed (for %n) */
 	long width;        /* remaining field width, or LONG_MAX */
+	int wide;          /* wide engine: count in characters, not bytes */
 };
 
 static int in_get(struct in *in)
@@ -54,13 +63,70 @@ static void in_unget(struct in *in, int c)
 	in->width++;
 }
 
+/*
+ * Read one whole multibyte character: its bytes go to mb (*k of them), its
+ * value to *wc.  Returns 1, 0 at the end of the input or of the field
+ * (nothing consumed), or -1 with errno EILSEQ on an invalid or truncated
+ * sequence.  The field width goes down by one character; %n counts the
+ * character's bytes, or one in the wide engine.
+ */
+static int in_getmb(struct in *in, char *mb, size_t *k, wchar_t *wc)
+{
+	mbstate_t st;
+	size_t n = 0;
+	if (in->width <= 0) return 0;
+	memset(&st, 0, sizeof st);
+	for (;;) {
+		int c = getc_fast(in->f);
+		if (c == EOF) {
+			if (!n) return 0;
+			break;
+		}
+		mb[n++] = (char)c;
+		size_t r = mbrtowc(wc, mb + n - 1, 1, &st);
+		if (r == (size_t)-2 && n < MB_LEN_MAX) continue;
+		if (r > 1) break;
+		*k = n;
+		in->width--;
+		in->count += in->wide ? 1 : (long long)n;
+		return 1;
+	}
+	errno = EILSEQ;
+	return -1;
+}
+
+/* Push back the character in_getmb just read.  Its bytes may have come
+ * from two buffer fills, so they are written back in front of rpos unless
+ * they are still there (the UNGET slack always has room; a string being
+ * scanned is never refilled, so it is never written). */
+static void in_ungetmb(struct in *in, const char *mb, size_t k)
+{
+	unsigned char *p = in->f->rpos - k;
+	if (memcmp(p, mb, k)) memcpy(p, mb, k);
+	in->f->rpos = p;
+	in->width++;
+	in->count -= in->wide ? 1 : (long long)k;
+}
+
 static void skip_space(struct in *in)
 {
 	int c;
 	long w = in->width;
 	in->width = LONG_MAX;
-	while (isspace(c = in_get(in)));
-	in_unget(in, c);
+	if (in->wide) {
+		char mb[MB_LEN_MAX];
+		size_t k;
+		wchar_t wc;
+		while (in_getmb(in, mb, &k, &wc) > 0) {
+			if (!iswspace((wint_t)wc)) {
+				in_ungetmb(in, mb, k);
+				break;
+			}
+		}
+	} else {
+		while (isspace(c = in_get(in)));
+		in_unget(in, c);
+	}
 	in->width = w;
 }
 
@@ -241,9 +307,38 @@ static const char *parse_set(const char *p, unsigned char set[32])
 
 #define IN_SET(set, c) ((set)[(unsigned char)(c) >> 3] & (1 << ((unsigned char)(c) & 7)))
 
-hidden int __vfscanf_core(FILE *restrict f, const char *restrict fmt, va_list ap)
+/* Wide engine: is wc in the scanset whose (multibyte) text is [s, e), the
+ * characters between '[' or '^' and the closing ']'?  Same syntax as
+ * parse_set: a leading ']' is a member, "a-z" a range unless the '-' is
+ * last. */
+static int wset_has(const char *s, const char *e, wchar_t wc)
 {
-	struct in in = { f, 0, LONG_MAX };
+	mbstate_t st;
+	wchar_t a, z;
+	memset(&st, 0, sizeof st);
+	if (s < e && *s == ']') {
+		if (wc == ']') return 1;
+		s++;
+	}
+	while (s < e) {
+		size_t k = mbrtowc(&a, s, (size_t)(e - s), &st);
+		if (k == 0 || k > (size_t)(e - s)) return 0;
+		s += k;
+		if (s[0] == '-' && s + 1 < e) {
+			k = mbrtowc(&z, s + 1, (size_t)(e - s - 1), &st);
+			if (k == 0 || k > (size_t)(e - s - 1)) return 0;
+			s += 1 + k;
+			if (a <= wc && wc <= z) return 1;
+		} else if (a == wc) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+hidden int __vfscanf_engine(FILE *restrict f, const char *restrict fmt, va_list ap, int wide_engine)
+{
+	struct in in = { f, 0, LONG_MAX, wide_engine };
 	int matches = 0, input_failure = 0;
 	const unsigned char *p;
 	unsigned char set[32];
@@ -261,6 +356,28 @@ hidden int __vfscanf_core(FILE *restrict f, const char *restrict fmt, va_list ap
 			if (*p == '%') {
 				p++;
 				skip_space(&in);
+			}
+			if (in.wide) {
+				/* match a whole character, and leave a mismatching
+				 * one unconsumed */
+				char mb[MB_LEN_MAX];
+				size_t k, fk;
+				wchar_t wc, fc;
+				mbstate_t st;
+				memset(&st, 0, sizeof st);
+				fk = mbrtowc(&fc, (const char *)p, MB_LEN_MAX, &st);
+				if (fk == 0 || fk > MB_LEN_MAX) goto done;
+				int r = in_getmb(&in, mb, &k, &wc);
+				if (r <= 0) {
+					input_failure = 1;
+					goto done;
+				}
+				if (wc != fc) {
+					in_ungetmb(&in, mb, k);
+					goto done;
+				}
+				p += fk - 1;
+				continue;
 			}
 			int c = in_get(&in);
 			if (c != *p) {
@@ -286,7 +403,9 @@ hidden int __vfscanf_core(FILE *restrict f, const char *restrict fmt, va_list ap
 			dest = pos_arg(ap, (*p - '0') * 10 + (p[1] - '0'));
 			p += 3;
 		}
-		for (; isdigit(*p); p++) width = width * 10 + (*p - '0');
+		/* saturate: a width beyond LONG_MAX is as good as unbounded */
+		for (; isdigit(*p); p++)
+			width = width > (LONG_MAX - 9) / 10 ? LONG_MAX : width * 10 + (*p - '0');
 		if (*p == 'm') {
 			alloc = 1;
 			p++;
@@ -326,23 +445,33 @@ hidden int __vfscanf_core(FILE *restrict f, const char *restrict fmt, va_list ap
 
 		switch (conv) {
 		case 'c': case 's': case '[': {
+			const char *sb = 0, *se = 0;
+			int sinv = 0;
 			if (conv == '[') {
 				const char *e = parse_set((const char *)p + 1, set);
 				if (!e) goto done;
+				sb = (const char *)p + 1;
+				if (*sb == '^') {
+					sinv = 1;
+					sb++;
+				}
+				se = e;
 				p = (const unsigned char *)e;
 			}
 			int wide = len == L_L;
-			size_t n = 0, cap = 0;
+			/* read whole characters (the width counts characters) */
+			int bychar = wide || in.wide;
+			size_t esz = wide ? sizeof(wchar_t) : 1;
+			size_t n = 0, nc = 0, cap = 0;
 			char *out = 0;
 			wchar_t *wout = 0;
 			char **adest = 0;
-			mbstate_t st;
-			memset(&st, 0, sizeof st);
 			if (!suppress) {
 				if (alloc) {
+					/* grown as needed: the width can be huge */
 					adest = dest;
-					cap = conv == 'c' ? (size_t)in.width : 32;
-					void *m = malloc(cap * (wide ? sizeof(wchar_t) : 1) + (wide ? sizeof(wchar_t) : 1));
+					cap = 32;
+					void *m = malloc((cap + 1) * esz);
 					if (!m) goto done;
 					if (wide) wout = m;
 					else out = m;
@@ -352,19 +481,47 @@ hidden int __vfscanf_core(FILE *restrict f, const char *restrict fmt, va_list ap
 					out = dest;
 				}
 			}
-			int c;
 			for (;;) {
-				if (in.width <= 0) break;
-				c = in_get(&in);
-				if (c == EOF) break;
-				if ((conv == 's' && isspace(c)) || (conv == '[' && !IN_SET(set, c))) {
-					in_unget(&in, c);
-					break;
+				char mb[MB_LEN_MAX];
+				size_t k = 1;
+				wchar_t wc = 0;
+				int c = 0;
+				if (bychar) {
+					int r = in_getmb(&in, mb, &k, &wc);
+					if (r < 0) {
+						if (alloc && !suppress) free(wide ? (void *)wout : (void *)out);
+						input_failure = 1;
+						goto done;
+					}
+					if (!r) break;
+					int stop = 0;
+					if (conv == 's') {
+						stop = in.wide ? iswspace((wint_t)wc) : k == 1 && isspace((unsigned char)mb[0]);
+					} else if (conv == '[') {
+						if (in.wide) {
+							stop = !wset_has(sb, se, wc) ^ sinv;
+						} else {
+							for (size_t i = 0; i < k; i++)
+								if (!IN_SET(set, mb[i])) stop = 1;
+						}
+					}
+					if (stop) {
+						in_ungetmb(&in, mb, k);
+						break;
+					}
+				} else {
+					c = in_get(&in);
+					if (c == EOF) break;
+					if ((conv == 's' && isspace(c)) || (conv == '[' && !IN_SET(set, c))) {
+						in_unget(&in, c);
+						break;
+					}
+					mb[0] = (char)c;
 				}
-				if (alloc && !suppress && n + 1 >= cap) {
-					size_t ncap = cap * 2 + 1;
-					void *m = realloc(wide ? (void *)wout : (void *)out,
-						ncap * (wide ? sizeof(wchar_t) : 1) + (wide ? sizeof(wchar_t) : 1));
+				size_t units = wide ? 1 : k;
+				if (alloc && !suppress && n + units > cap) {
+					size_t ncap = cap * 2 + units;
+					void *m = realloc(wide ? (void *)wout : (void *)out, (ncap + 1) * esz);
 					if (!m) {
 						free(wide ? (void *)wout : (void *)out);
 						goto done;
@@ -373,28 +530,16 @@ hidden int __vfscanf_core(FILE *restrict f, const char *restrict fmt, va_list ap
 					else out = m;
 					cap = ncap;
 				}
-				if (wide) {
-					/* gather one multibyte character */
-					char ch = (char)c;
-					wchar_t wc;
-					size_t r = mbrtowc(&wc, &ch, 1, &st);
-					if (r == (size_t)-1) {
-						errno = EILSEQ;
-						goto done;
-					}
-					if (r == (size_t)-2) continue;
-					if (wout) wout[n] = wc;
-					n++;
-				} else {
-					if (out) out[n] = (char)c;
-					n++;
-				}
+				if (wout) wout[n] = wc;
+				else if (out) memcpy(out + n, mb, k);
+				n += units;
+				nc++;
 			}
-			if (!n) {
+			if (!nc) {
 				if (alloc && !suppress) free(wide ? (void *)wout : (void *)out);
 				goto done;
 			}
-			if (conv == 'c' && n < (size_t)(width ? width : 1)) {
+			if (conv == 'c' && nc < (size_t)(width ? width : 1)) {
 				/* %c needs exactly `width` characters */
 				if (alloc && !suppress) free(wide ? (void *)wout : (void *)out);
 				input_failure = 1;
@@ -486,6 +631,11 @@ done:
 	return matches;
 }
 
+hidden int __vfscanf_core(FILE *restrict f, const char *restrict fmt, va_list ap)
+{
+	return __vfscanf_engine(f, fmt, ap, 0);
+}
+
 int vfscanf(FILE *restrict f, const char *restrict fmt, va_list ap)
 {
 	FLOCK(f);
@@ -523,7 +673,7 @@ static size_t string_read(FILE *f, unsigned char *buf, size_t n)
 	return 0;
 }
 
-int vsscanf(const char *restrict s, const char *restrict fmt, va_list ap)
+hidden int __vsscanf_engine(const char *restrict s, const char *restrict fmt, va_list ap, int wide)
 {
 	FILE f;
 	size_t len = strlen(s);
@@ -534,7 +684,12 @@ int vsscanf(const char *restrict s, const char *restrict fmt, va_list ap)
 	f.read = string_read;
 	f.rpos = (unsigned char *)s;
 	f.rend = (unsigned char *)s + len;
-	return __vfscanf_core(&f, fmt, ap);
+	return __vfscanf_engine(&f, fmt, ap, wide);
+}
+
+int vsscanf(const char *restrict s, const char *restrict fmt, va_list ap)
+{
+	return __vsscanf_engine(s, fmt, ap, 0);
 }
 
 int sscanf(const char *restrict s, const char *restrict fmt, ...)

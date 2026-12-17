@@ -513,6 +513,29 @@ static long leap_corr(int64_t t, int *hit)
 	return corr;
 }
 
+/* Convert a POSIX time (no leap seconds) to the zone's time scale, which
+ * counts the inserted leap seconds in "right/" zones.  A record applies
+ * once its occurrence, itself on the leap-inclusive scale, is reached by
+ * the time corrected so far; the leap second itself (occ == p + corr) is
+ * never produced, so 23:59:60 normalizes to the following 00:00:00. */
+static int64_t to_zone_scale(int64_t p)
+{
+	long corr = 0;
+	size_t rec = (size_t)zone.tsize + 4;
+	for (uint32_t i = 0; i < zone.leapcnt; i++) {
+		const unsigned char *l = zone.leaps + i * rec;
+		if (be_time(l, zone.tsize) > p + corr) break;
+		corr = (int32_t)be32(l + zone.tsize);
+	}
+	return p + corr;
+}
+
+/* lookup() for a POSIX-scale time */
+static void lookup_posix(int64_t p, long *off, int *dst, const char **abbr)
+{
+	lookup(zone.leapcnt ? to_zone_scale(p) : p, off, dst, abbr);
+}
+
 hidden void __tz_local(int64_t t, long *gmtoff, int *isdst, const char **abbr,
 	long *leapcorr, int *leap_sec)
 {
@@ -538,19 +561,19 @@ hidden void __tz_local(int64_t t, long *gmtoff, int *isdst, const char **abbr,
 hidden int64_t __tz_mktime(struct tm *tm, int64_t local_secs)
 {
 	long offs[2], o;
-	int dsts[2], d, hit;
+	int dsts[2], d;
 	const char *ab;
 	int64_t best = 0;
 	int found = 0;
 
 	__lock_always(&tz_lock);
 	tz_update();
-	lookup(local_secs - 86400, &offs[0], &dsts[0], &ab);
-	lookup(local_secs + 86400, &offs[1], &dsts[1], &ab);
+	lookup_posix(local_secs - 86400, &offs[0], &dsts[0], &ab);
+	lookup_posix(local_secs + 86400, &offs[1], &dsts[1], &ab);
 
 	for (int i = 0; i < 2 && !found; i++) {
 		int64_t t = local_secs - offs[i];
-		lookup(t, &o, &d, &ab);
+		lookup_posix(t, &o, &d, &ab);
 		if (o != offs[i]) continue;
 		if (tm->tm_isdst >= 0 && d != (tm->tm_isdst > 0)) {
 			/* consistent instant, but of the other kind: try the
@@ -566,7 +589,6 @@ hidden int64_t __tz_mktime(struct tm *tm, int64_t local_secs)
 		/* reinterpret in the requested kind of time */
 		long std = -timezone;
 		long want = tm->tm_isdst > 0 ? (zone.has_rule && zone.rule.has_dst ? zone.rule.dst_off : std + 3600) : std;
-		lookup(best, &o, &d, &ab);
 		best = local_secs - want;
 	} else if (!found) {
 		/* nonexistent local time: shift forward across the gap */
@@ -574,8 +596,11 @@ hidden int64_t __tz_mktime(struct tm *tm, int64_t local_secs)
 		if (tm->tm_isdst > 0 && dsts[1]) before = offs[0];
 		best = local_secs - before;
 	}
-	long corr = zone.leapcnt ? leap_corr(best, &hit) : 0;
-	best += corr;
+	/* Everything above is on the POSIX scale; the result is a time_t of
+	 * the zone, which counts leap seconds in "right/" zones.  A seconds
+	 * field of 60 means the second after :59, which is the inserted leap
+	 * second itself when there is one (so mktime(localtime(t)) == t). */
+	if (zone.leapcnt) best = tm->tm_sec == 60 ? to_zone_scale(best - 1) + 1 : to_zone_scale(best);
 	__unlock_always(&tz_lock);
 	return best;
 }

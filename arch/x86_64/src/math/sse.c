@@ -11,7 +11,7 @@
 
 double sqrt(double x)
 {
-	if (x < 0) return __math_invalid(x);
+	if (__builtin_isless(x, 0)) return __math_invalid(x);    /* quiet on NaN */
 	double r;
 	__asm__ ("sqrtsd %1, %0" : "=x"(r) : "x"(x));
 	return r;
@@ -19,7 +19,7 @@ double sqrt(double x)
 
 float sqrtf(float x)
 {
-	if (x < 0) return __math_invalidf(x);
+	if (__builtin_isless(x, 0)) return __math_invalidf(x);
 	float r;
 	__asm__ ("sqrtss %1, %0" : "=x"(r) : "x"(x));
 	return r;

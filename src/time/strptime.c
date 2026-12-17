@@ -181,7 +181,7 @@ static char *parse(const char *s, const char *f, struct tm *tm, const struct __s
 			s = skip_space(s);
 			if (!(s = names(s, l, 2, 2, &v, loc))) return 0;
 			pm = v;
-			if (tm->tm_hour <= 12) tm->tm_hour = tm->tm_hour % 12 + 12 * pm;
+			if (tm->tm_hour >= 0 && tm->tm_hour <= 12) tm->tm_hour = tm->tm_hour % 12 + 12 * pm;
 			break;
 		}
 		case 'r':
@@ -273,7 +273,17 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 
 int getdate_err;
 
-/* getdate: try each template from the file named by DATEMSK. */
+/*
+ * getdate: try each template from the file named by DATEMSK.  Fields the
+ * template does not set start out as UNSET and are then filled in by the
+ * XSI rules, relative to the current local time: a weekday alone is the
+ * first such day from today on, a month alone the first such month from
+ * the current one (on its first day), no time of day means the current
+ * one, a time without a date is the first such hour from now on, and
+ * any other missing date field (the month and day after a year alone) is
+ * the current one.
+ */
+#define UNSET INT_MIN
 struct tm *getdate(const char *s)
 {
 	static struct tm tm;
@@ -287,6 +297,13 @@ struct tm *getdate(const char *s)
 		getdate_err = 2;
 		return 0;
 	}
+	time_t now = time(0);
+	struct tm cur;
+	if (!localtime_r(&now, &cur)) {
+		fclose(f);
+		getdate_err = 8;
+		return 0;
+	}
 	char line[256];
 	struct tm *res = 0;
 	getdate_err = 7;
@@ -294,19 +311,44 @@ struct tm *getdate(const char *s)
 		size_t l = strlen(line);
 		if (l && line[l - 1] == '\n') line[--l] = 0;
 		memset(&tm, 0, sizeof tm);
-		tm.tm_mday = 1;
-		tm.tm_isdst = -1;
-		tm.tm_year = INT_MIN;
+		tm.tm_year = tm.tm_mon = tm.tm_mday = tm.tm_wday = UNSET;
+		tm.tm_hour = tm.tm_min = tm.tm_sec = UNSET;
 		const char *end = strptime(s, line, &tm);
 		if (!end) continue;
 		while (isspace((unsigned char)*end)) end++;
 		if (*end) continue;
-		if (tm.tm_year == INT_MIN) {
-			time_t now = time(0);
-			struct tm cur;
-			localtime_r(&now, &cur);
-			tm.tm_year = cur.tm_year;
+
+		int have_y = tm.tm_year != UNSET, have_m = tm.tm_mon != UNSET;
+		int have_d = tm.tm_mday != UNSET, have_wd = tm.tm_wday != UNSET;
+		int have_date = have_y || have_m || have_d;
+		int have_time = tm.tm_hour != UNSET || tm.tm_min != UNSET || tm.tm_sec != UNSET;
+		if (!have_time) {
+			tm.tm_hour = cur.tm_hour;
+			tm.tm_min = cur.tm_min;
+			tm.tm_sec = cur.tm_sec;
+		} else {
+			if (tm.tm_hour == UNSET) tm.tm_hour = 0;
+			if (tm.tm_min == UNSET) tm.tm_min = 0;
+			if (tm.tm_sec == UNSET) tm.tm_sec = 0;
 		}
+		if (!have_y) tm.tm_year = cur.tm_year;
+		if (have_m) {
+			/* a month without a year: from the current month on */
+			if (!have_y && tm.tm_mon < cur.tm_mon) tm.tm_year++;
+			if (!have_d) tm.tm_mday = 1;
+		} else {
+			/* no month, with or without a year: the current one */
+			tm.tm_mon = cur.tm_mon;
+			if (!have_d) tm.tm_mday = cur.tm_mday;
+		}
+		if (!have_date && have_wd) {
+			/* a weekday alone: the first such day from today on */
+			tm.tm_mday += (tm.tm_wday - cur.tm_wday + 7) % 7;
+		} else if (!have_date && have_time && tm.tm_hour < cur.tm_hour) {
+			/* a time alone: the first such hour from now on */
+			tm.tm_mday++;
+		}
+		tm.tm_isdst = -1;
 		if (mktime(&tm) == -1) {
 			getdate_err = 8;
 			continue;

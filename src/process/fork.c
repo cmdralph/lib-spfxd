@@ -44,15 +44,20 @@ int pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(vo
 	return 0;
 }
 
-static void run_handlers(int who)
+/* Prepare handlers run under atfork_lock.  The parent and child handlers
+ * run after it is released (a handler may itself call pthread_atfork), so
+ * they walk only up to `last`, the newest pair whose prepare handler ran:
+ * a pair registered meanwhile takes no part in this fork. */
+static void run_handlers(int who, struct atfork *first, struct atfork *last)
 {
 	if (who < 0) {
-		for (struct atfork *a = newest; a; a = a->older)
+		for (struct atfork *a = last; a; a = a->older)
 			if (a->prepare) a->prepare();
-	} else {
-		for (struct atfork *a = oldest; a; a = a->newer) {
+	} else if (last) {
+		for (struct atfork *a = first;; a = a->newer) {
 			void (*f)(void) = who ? a->child : a->parent;
 			if (f) f();
+			if (a == last) break;
 		}
 	}
 }
@@ -64,12 +69,23 @@ pid_t _Fork(void)
 	sigset_t set;
 	struct pthread *self = __self();
 
-	__block_all_sigs(&set);
+	/* Take the thread-list lock with SIGSYNCCALL still deliverable: a
+	 * __synccall holding the lock waits for every listed thread, this one
+	 * included, to run its handler.  Once the lock is held no synccall
+	 * can be in progress and all signals can be blocked. */
+	__block_app_sigs(&set);
 	__tl_lock();
+	__block_all_sigs(0);
 	long ret = __syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
 	if (ret == 0) {
 		self->tid = (int)__syscall(SYS_gettid);
-		/* the kernel does not inherit robust-list registrations */
+		/* The child holds none of the parent's robust mutexes: start
+		 * from an empty list (the old one links mutexes that may sit
+		 * in shared memory and stay in use by the parent), and
+		 * register it again, since the kernel does not inherit
+		 * robust-list registrations. */
+		self->robust.head = (void *)&self->robust.head;
+		self->robust.pending = 0;
 		if (self->robust_registered)
 			__syscall(SYS_set_robust_list, &self->robust, 3 * sizeof(long));
 		self->next = self->prev = self;
@@ -87,7 +103,8 @@ pid_t _Fork(void)
 pid_t fork(void)
 {
 	__lock_always(&atfork_lock);
-	run_handlers(-1);
+	struct atfork *first = oldest, *last = newest;
+	run_handlers(-1, first, last);
 	__ldso_atfork(-1);
 	__stdio_atfork(-1);
 	__malloc_atfork(-1);
@@ -98,6 +115,6 @@ pid_t fork(void)
 	__ldso_atfork(who);
 	if (who) atfork_lock = 0;
 	else __unlock_always(&atfork_lock);
-	run_handlers(who);
+	run_handlers(who, first, last);
 	return pid;
 }

@@ -92,7 +92,8 @@ float __math_narrowf(double y)
 {
 	float r = (float)y;
 	if (__builtin_isinf(r) && !__builtin_isinf(y)) errno = ERANGE;
-	else if (__builtin_fabsf(r) < FLT_MIN && y != 0) errno = ERANGE;
+	/* quiet compare: an ordered < on a NaN raises invalid */
+	else if (__builtin_isless(__builtin_fabsf(r), FLT_MIN) && y != 0) errno = ERANGE;
 	return r;
 }
 

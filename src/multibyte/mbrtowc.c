@@ -189,10 +189,13 @@ int wctomb(char *s, wchar_t wc)
 size_t mbsnrtowcs(wchar_t *restrict ws, const char **restrict src, size_t n, size_t wn,
 	mbstate_t *restrict st)
 {
+	/* ISO C: with a null ps each function has its own internal state,
+	 * never shared with mbrtowc's */
+	static mbstate_t own_state;
 	const char *s = *src;
 	size_t cnt = 0;
 	wchar_t tmp;
-	if (!st) st = &internal_state;
+	if (!st) st = &own_state;
 	while (n && (!ws || cnt < wn)) {
 		size_t r = mbrtowc(ws ? ws + cnt : &tmp, s, n, st);
 		if (r == (size_t)-1) {
@@ -219,7 +222,8 @@ size_t mbsnrtowcs(wchar_t *restrict ws, const char **restrict src, size_t n, siz
 
 size_t mbsrtowcs(wchar_t *restrict ws, const char **restrict src, size_t wn, mbstate_t *restrict st)
 {
-	return mbsnrtowcs(ws, (const char **)src, (size_t)-1, wn, st);
+	static mbstate_t own_state;
+	return mbsnrtowcs(ws, (const char **)src, (size_t)-1, wn, st ? st : &own_state);
 }
 
 size_t wcsnrtombs(char *restrict d, const wchar_t **restrict src, size_t wn, size_t n,

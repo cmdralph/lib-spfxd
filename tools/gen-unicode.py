@@ -10,19 +10,23 @@ supplies the simple case mappings, which the module does not expose
 
 Character classes (documented in README):
   alpha  general categories L*, Nl, Mn, Mc  (letters, letter numbers and
-         the combining marks that are part of words)
+         the combining marks that are part of words), and every upper or
+         lower character (ISO C: iswupper/iswlower imply iswalpha), e.g.
+         the circled letters U+24B6..U+24E9
   upper  Lu, Lt and every character with a different simple lowercase
   lower  Ll and every character with a different simple uppercase
   space  White_Space characters except the no-break spaces (U+00A0,
-         U+2007, U+202F), which must not split words
+         U+2007, U+202F), which must not split words; the information
+         separators U+001C..U+001F are not White_Space
   cntrl  Cc, U+2028, U+2029
   punct  graphic characters that are not alphanumeric
   graph  everything assigned except Cc, Cs, Zs, Zl, Zp and noncharacters
   print  graph plus Zs (spaces that occupy a column)
   digit/xdigit are ASCII-only, as ISO C requires.
 Case mapping uses simple (one-to-one) mappings only.
-wcwidth: -1 for controls, 0 for combining/format/zero-width, 2 for East
-Asian Wide/Fullwidth (and unassigned CJK blocks), 1 otherwise.
+wcwidth: -1 for controls and every other non-printable code point
+(unassigned, surrogates, noncharacters, U+2028/U+2029), 0 for
+combining/format/zero-width, 2 for East Asian Wide/Fullwidth, 1 otherwise.
 """
 import unicodedata, sys
 
@@ -45,10 +49,12 @@ NBSP = {0xA0, 0x2007, 0x202F}
 def is_space(c):
     ch = chr(c)
     if c in NBSP: return False
+    # str.isspace() also accepts U+001C..U+001F, which are not White_Space
+    if 0x1C <= c <= 0x1F: return False
     return ch.isspace() and cat(c) in ('Zs', 'Zl', 'Zp', 'Cc')
 def is_alpha(c):
     if c < 128: return chr(c).isalpha()
-    return cat(c)[0] == 'L' or cat(c) in ('Nl', 'Mn', 'Mc')
+    return cat(c)[0] == 'L' or cat(c) in ('Nl', 'Mn', 'Mc') or is_upper(c) or is_lower(c)
 if len(sys.argv) != 2:
     sys.exit("usage: tools/gen-unicode.py UnicodeData.txt  (Unicode %s)" % unicodedata.unidata_version)
 SIMPLE_UPPER, SIMPLE_LOWER = {}, {}
@@ -84,11 +90,10 @@ def is_punct(c): return is_graph(c) and not is_alpha(c) and not (48 <= c <= 57) 
 def width(c):
     if c == 0: return 0
     k = cat(c)
-    if k == 'Cc': return -1
+    if k == 'Cc' or not is_print(c): return -1
     if k in ('Mn', 'Me', 'Cf') and c != 0xAD: return 0
     if 0x1160 <= c <= 0x11FF or c == 0x200B: return 0
     if unicodedata.east_asian_width(chr(c)) in ('W', 'F'): return 2
-    if k == 'Cn' and (0x20000 <= c <= 0x3FFFD or 0x3400 <= c <= 0x4DBF or 0x4E00 <= c <= 0x9FFF): return 2
     return 1
 
 def emit_ranges(name, rs):
@@ -179,7 +184,9 @@ static uint32_t map_case(const struct ucase *t, size_t n, uint32_t c)
 	while (lo < hi) {
 		size_t mid = (lo + hi) / 2;
 		if (c < t[mid].start) hi = mid;
-		else if (c >= t[mid].start + (uint32_t)t[mid].count * t[mid].stride) lo = mid + 1;
+		/* the run's last member is start + (count-1)*stride; with stride 2
+		 * the code point after it can start the next run */
+		else if (c > t[mid].start + (uint32_t)(t[mid].count - 1) * t[mid].stride) lo = mid + 1;
 		else {
 			if ((c - t[mid].start) % t[mid].stride) return c;
 			return (uint32_t)((int32_t)c + t[mid].delta);
@@ -211,6 +218,8 @@ hidden int __uni_width(uint32_t c)
 	if (c < 0x300) return 1;
 	if (in_ranges(zero_width_r, N(zero_width_r), c)) return 0;
 	if (in_ranges(wide_r, N(wide_r), c)) return 2;
+	/* not printable (unassigned, surrogate, noncharacter, U+2028/9) */
+	if (!__uni_print(c)) return -1;
 	return 1;
 }
 """)

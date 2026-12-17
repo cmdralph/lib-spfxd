@@ -1,9 +1,25 @@
 /*
  * lib-spfxd — POSIX semaphores.
  *
- * Unnamed: __val is the count; __waiters lets sem_post skip the wake-up
- * system call when nobody sleeps.  Waiters sleep on the futex while the
- * count is zero.
+ * __val holds the count in its low 31 bits (SEM_VALUE_MAX is 2^31-1) and
+ * SEM_WAITED, set by a thread about to sleep, in bit 31.  sem_post adds
+ * one and wakes a sleeper when the flag was set in the value it replaced:
+ * it decides from that local copy and touches nothing in the semaphore
+ * after publishing the new count, because the thread that takes the count
+ * may destroy and free the semaphore at once (sem_destroy permits it).
+ * Sleepers wait for the exact value SEM_WAITED (count 0), so any post
+ * either wakes them or makes their FUTEX_WAIT fail.  __waiters counts the
+ * threads in the sleeping path; one that takes the last unit while it is
+ * the only such thread clears the flag, others leave it for the next post
+ * to wake the rest (at worst one needless wake-up).  A waiter that leaves
+ * without a unit (timeout, signal, cancellation) leaves the flag behind;
+ * sem_post drops it from the value it publishes when it saw nobody on the
+ * sleeping path, reading __waiters before its CAS while the semaphore is
+ * certainly alive, so later posts make no system call.  A thread that sets
+ * the flag after that read changes __val and makes the CAS fail, but
+ * threads that found the flag already set go to sleep without changing
+ * __val; a post that drops the flag therefore wakes every sleeper, and
+ * those that find no unit set the flag again.
  *
  * Named: a sem_t lives in a shared mapping of /dev/shm/sem.NAME.  Opening
  * the same name again in a process returns the same address (refcounted),
@@ -21,6 +37,9 @@
 #include <stdio.h>
 #include <unistd.h>
 #include "pthread_impl.h"
+
+#define SEM_WAITED ((int)0x80000000)
+#define SEM_COUNT 0x7fffffff
 
 int sem_init(sem_t *s, int shared, unsigned value)
 {
@@ -41,29 +60,31 @@ int sem_destroy(sem_t *s)
 
 int sem_getvalue(sem_t *restrict s, int *restrict v)
 {
-	int x = s->__val;
-	*v = x < 0 ? 0 : x;
+	*v = s->__val & SEM_COUNT;
 	return 0;
 }
 
 int sem_post(sem_t *s)
 {
+	int priv = !s->__shared, v, nv;
 	for (;;) {
-		int v = s->__val;
-		if (v == SEM_VALUE_MAX) {
+		v = s->__val;
+		if ((v & SEM_COUNT) == SEM_VALUE_MAX) {
 			errno = EOVERFLOW;
 			return -1;
 		}
-		if (a_cas(&s->__val, v, v + 1) == v) break;
+		nv = v + 1;
+		if (!a_load(&s->__waiters)) nv &= ~SEM_WAITED;
+		if (a_cas(&s->__val, v, nv) == v) break;
 	}
-	if (a_load(&s->__waiters)) __futex_wake(&s->__val, 1, !s->__shared);
+	if (v & SEM_WAITED) __futex_wake(&s->__val, nv & SEM_WAITED ? 1 : -1, priv);
 	return 0;
 }
 
 int sem_trywait(sem_t *s)
 {
 	int v;
-	while ((v = s->__val) > 0)
+	while ((v = s->__val) & SEM_COUNT)
 		if (a_cas(&s->__val, v, v - 1) == v) return 0;
 	errno = EAGAIN;
 	return -1;
@@ -76,24 +97,33 @@ static void unwait(void *p)
 
 int sem_clockwait(sem_t *restrict s, clockid_t clk, const struct timespec *restrict at)
 {
+	struct __spfxd_cleanup cb;
+	int priv = !s->__shared, r = 0;
+
 	pthread_testcancel();
 	if (!sem_trywait(s)) return 0;
-	for (int spins = 100; spins && s->__val <= 0; spins--) a_spin();
-	while (sem_trywait(s)) {
-		struct __spfxd_cleanup cb;
-		a_inc(&s->__waiters);
-		__spfxd_cleanup_push(&cb, unwait, (void *)&s->__waiters);
-		int r = 0;
-		if (s->__val <= 0) r = __timedwait(&s->__val, s->__val < 0 ? s->__val : 0, clk, at, !s->__shared, 1);
-		__spfxd_cleanup_pop(&cb, 1);
-		if (r && r != EINTR) {
-			errno = r;
-			return -1;
+	for (int spins = 100; spins && !(s->__val & SEM_COUNT); spins--) a_spin();
+	a_inc(&s->__waiters);
+	__spfxd_cleanup_push(&cb, unwait, (void *)&s->__waiters);
+	for (;;) {
+		int v = s->__val;
+		if (v & SEM_COUNT) {
+			int nv = v - 1;
+			/* the last unit, and no other thread on this path */
+			if (nv == SEM_WAITED && a_load(&s->__waiters) == 1) nv = 0;
+			if (a_cas(&s->__val, v, nv) == v) break;
+			continue;
 		}
-		if (r == EINTR) {
-			errno = EINTR;
-			return -1;
+		if (!(v & SEM_WAITED)) {
+			if (a_cas(&s->__val, v, SEM_WAITED) != v) continue;
 		}
+		r = __timedwait(&s->__val, SEM_WAITED, clk, at, priv, 1);
+		if (r) break;                   /* ETIMEDOUT, EINTR, EINVAL */
+	}
+	__spfxd_cleanup_pop(&cb, 1);
+	if (r) {
+		errno = r;
+		return -1;
 	}
 	return 0;
 }

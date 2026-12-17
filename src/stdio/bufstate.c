@@ -53,8 +53,13 @@ hidden void __stdin_refill_hook(FILE *f)
 	}
 }
 
+/* __uflow and __overflow are the slow paths of the byte functions (getc,
+ * putc, ...), which make an unoriented stream byte-oriented (C11
+ * 7.21.2p4); the wide functions orient the stream before getting here,
+ * and the fast paths are only reachable after a slow path has run. */
 hidden int __uflow(FILE *f)
 {
+	if (!f->mode) f->mode = -1;
 	if (__toread(f)) return EOF;
 	__stdin_refill_hook(f);
 	size_t cap = f->buf_size ? f->buf_size : 1;
@@ -68,6 +73,7 @@ hidden int __uflow(FILE *f)
 hidden int __overflow(FILE *f, int ch)
 {
 	unsigned char c = (unsigned char)ch;
+	if (!f->mode) f->mode = -1;
 	if (!f->wend && __towrite(f)) return EOF;
 	if (f->wpos != f->wend) {
 		*f->wpos++ = c;

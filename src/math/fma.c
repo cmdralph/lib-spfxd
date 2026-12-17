@@ -214,8 +214,12 @@ double fma(double x, double y, double z)
 		if (likely(__builtin_fabs(r) >= DBL_MIN && __builtin_fabs(r) <= DBL_MAX)) return r;
 	}
 #endif
-	if (!__builtin_isfinite(x) || !__builtin_isfinite(y) || !__builtin_isfinite(z) || x == 0 || y == 0)
+	if (!__builtin_isfinite(x) || !__builtin_isfinite(y) || !__builtin_isfinite(z) || x == 0 || y == 0) {
+		/* the exact product of finite x, y is finite: an infinite z is
+		 * the result (x * y might round to the opposite infinity) */
+		if (__builtin_isfinite(x) && __builtin_isfinite(y) && __builtin_isinf(z)) return z;
 		return x * y + z;
+	}
 	uint64_t ux = asuint64(x), uy = asuint64(y), uz = asuint64(z);
 	int ex = (int)(ux >> 52 & 0x7ff), ey = (int)(uy >> 52 & 0x7ff), ez = (int)(uz >> 52 & 0x7ff);
 	uint64_t mx = ux & 0x000fffffffffffffULL, my = uy & 0x000fffffffffffffULL, mz = uz & 0x000fffffffffffffULL;
@@ -247,8 +251,12 @@ float fmaf(float x, float y, float z)
 		if (likely(__builtin_fabsf(r) >= FLT_MIN && __builtin_fabsf(r) <= FLT_MAX)) return r;
 	}
 #endif
-	if (!__builtin_isfinite(x) || !__builtin_isfinite(y) || !__builtin_isfinite(z) || x == 0 || y == 0)
+	if (!__builtin_isfinite(x) || !__builtin_isfinite(y) || !__builtin_isfinite(z) || x == 0 || y == 0) {
+		/* the exact product of finite x, y is finite: an infinite z is
+		 * the result (x * y might round to the opposite infinity) */
+		if (__builtin_isfinite(x) && __builtin_isfinite(y) && __builtin_isinf(z)) return z;
 		return x * y + z;
+	}
 	uint32_t ux = asuint(x), uy = asuint(y), uz = asuint(z);
 	int ex = (int)(ux >> 23 & 0xff), ey = (int)(uy >> 23 & 0xff), ez = (int)(uz >> 23 & 0xff);
 	uint64_t mx = ux & 0x7fffff, my = uy & 0x7fffff, mz = uz & 0x7fffff;
@@ -263,8 +271,12 @@ float fmaf(float x, float y, float z)
 /* x87 extended; the binary128 fmal is in ldbl128.c */
 long double fmal(long double x, long double y, long double z)
 {
-	if (!__builtin_isfinite(x) || !__builtin_isfinite(y) || !__builtin_isfinite(z) || x == 0 || y == 0)
+	if (!__builtin_isfinite(x) || !__builtin_isfinite(y) || !__builtin_isfinite(z) || x == 0 || y == 0) {
+		/* the exact product of finite x, y is finite: an infinite z is
+		 * the result (x * y might round to the opposite infinity) */
+		if (__builtin_isfinite(x) && __builtin_isfinite(y) && __builtin_isinf(z)) return z;
 		return x * y + z;
+	}
 	union ldshape a = { x }, b = { y }, c = { z };
 	int ex = a.i.se & 0x7fff, ey = b.i.se & 0x7fff, ez = c.i.se & 0x7fff;
 	if (!ex) ex = 1;                         /* pseudo-denormal/denormal: integer bit 0 */

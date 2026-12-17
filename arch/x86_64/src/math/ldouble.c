@@ -329,7 +329,10 @@ long double nanl(const char *s)
 long double fdiml(long double x, long double y)
 {
 	if (__builtin_isnan(x) || __builtin_isnan(y)) return x + y;
-	return x > y ? x - y : 0.0L;
+	if (!(x > y)) return 0.0L;
+	long double r = x - y;
+	if (__builtin_isinf(r) && !__builtin_isinf(x) && !__builtin_isinf(y)) errno = ERANGE;
+	return r;
 }
 
 long double fmaxl(long double x, long double y)
@@ -384,7 +387,7 @@ long long llrintl(long double x)
 long double fmodl(long double x, long double y)
 {
 	if (__builtin_isnan(x) || __builtin_isnan(y)) return x + y;
-	if (__builtin_isinf(x) || y == 0) return __math_invalidl(x * y);
+	if (__builtin_isinf(x) || y == 0) return __math_invalidl(y != 0 ? x : y);
 	if (__builtin_isinf(y)) return x;
 	long double r;
 	unsigned short sw;
@@ -397,7 +400,7 @@ long double remquol(long double x, long double y, int *quo)
 {
 	*quo = 0;
 	if (__builtin_isnan(x) || __builtin_isnan(y)) return x + y;
-	if (__builtin_isinf(x) || y == 0) return __math_invalidl(x * y);
+	if (__builtin_isinf(x) || y == 0) return __math_invalidl(y != 0 ? x : y);
 	if (__builtin_isinf(y)) return x;
 	long double r;
 	unsigned sw;
@@ -454,6 +457,10 @@ long double expl(long double x)
 	if (__builtin_isnan(x)) return x + x;
 	if (__builtin_isinf(x)) return x > 0 ? x : 0.0L;
 	if (fabsl(x) < 0x1p-66L) return 1.0L + x;
+	/* out of range: also keeps x below LDBL_MAX / (2^32 + 1), where the
+	 * splitting in mul_const would overflow and produce a NaN */
+	if (x > 11357.0L) return __math_oflowl(0);
+	if (x < -11400.0L) return __math_uflowl(0);
 	return exp2_dd(mul_const(x, __log2el), 0);
 }
 
@@ -613,6 +620,8 @@ long double powl(long double x, long double y)
 		if (!yk) return __math_invalidl(x);
 		sign = yk == 1;
 		x = -x;
+		/* (-1)^y: the x == 1 shortcut above saw the negative x */
+		if (x == 1.0L) return sign ? -1.0L : 1.0L;
 	}
 	if (fabsl(y) >= 0x1p80L) {
 		if ((x > 1.0L) == (y > 0)) return __math_oflowl((uint32_t)sign);

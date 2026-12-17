@@ -184,5 +184,12 @@ double tgamma(double x)
 	den.hi *= sc;
 	den.lo *= sc;
 	dd_t q = dd_div(dd_c(__pi_dd), den);
-	return __exp_finish(q, -k - e, neg);
+	/* q is in (pi, 2 pi]; __exp_finish needs a mantissa in [1, 2) to
+	 * tell normal from subnormal results and to round the latter once */
+	int e2;
+	(void)frexp(q.hi, &e2);
+	sc = scalbn(1.0, 1 - e2);
+	q.hi *= sc;
+	q.lo *= sc;
+	return __exp_finish(q, -k - e + e2 - 1, neg);
 }

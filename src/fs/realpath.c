@@ -39,6 +39,11 @@ char *realpath(const char *restrict path, char *restrict resolved)
 		if (olen == 1) olen = 0;   /* cwd is "/" */
 	}
 
+	/* Set when out ends in a component found to exist but not known to
+	 * be a directory.  A following ordinary component is checked by the
+	 * kernel (readlink fails with ENOTDIR), but "." and ".." are handled
+	 * textually, so they must check it here. */
+	int unchecked = 0;
 	char *p = rest;
 	while (*p) {
 		while (*p == '/') p++;
@@ -46,6 +51,16 @@ char *realpath(const char *restrict path, char *restrict resolved)
 		char *e = strchrnul(p, '/');
 		size_t clen = (size_t)(e - p);
 
+		if (unchecked && p[0] == '.' && (clen == 1 || (clen == 2 && p[1] == '.'))) {
+			struct stat st;
+			out[olen] = 0;
+			if (stat(out, &st) < 0) return 0;
+			if (!S_ISDIR(st.st_mode)) {
+				errno = ENOTDIR;
+				return 0;
+			}
+			unchecked = 0;
+		}
 		if (clen == 1 && p[0] == '.') {
 			p = e;
 			continue;
@@ -69,6 +84,7 @@ char *realpath(const char *restrict path, char *restrict resolved)
 		if (k < 0) {
 			if (errno != EINVAL) return 0;   /* not a link: must exist */
 			olen = newlen;
+			unchecked = 1;
 			p = e;
 			continue;
 		}
@@ -86,6 +102,7 @@ char *realpath(const char *restrict path, char *restrict resolved)
 		memcpy(rest, link, (size_t)k);
 		p = rest;
 		if (link[0] == '/') olen = 0;
+		unchecked = 0;   /* out held a link, so it is a directory (or "/") */
 	}
 	if (!olen) out[olen++] = '/';
 	out[olen] = 0;

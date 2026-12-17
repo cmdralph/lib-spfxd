@@ -129,19 +129,24 @@ static void *worker(void *arg)
 	return 0;
 }
 
+/* A request rejected before it was queued.  Its error status is set too:
+ * lio_listio reports such failures only through aio_error, and a stale
+ * value there (0, or EINPROGRESS from an earlier use) would be wrong. */
+static int reject(struct aiocb *cb, int err)
+{
+	cb->__ret = -1;
+	a_store(&cb->__err, err);
+	errno = err;
+	return -1;
+}
+
 static int submit(struct aiocb *cb, int op)
 {
 	if (op == OP_READ || op == OP_WRITE) {
-		if (cb->aio_offset < 0 || cb->aio_nbytes > SSIZE_MAX) {
-			errno = EINVAL;
-			return -1;
-		}
+		if (cb->aio_offset < 0 || cb->aio_nbytes > SSIZE_MAX) return reject(cb, EINVAL);
 	}
 	struct req *r = malloc(sizeof *r);
-	if (!r) {
-		errno = EAGAIN;
-		return -1;
-	}
+	if (!r) return reject(cb, EAGAIN);
 	r->cb = cb;
 	r->op = op;
 	cb->__ret = 0;
@@ -174,10 +179,7 @@ static int submit(struct aiocb *cb, int op)
 		if (r->next) r->next->prev = r->prev;
 		pthread_mutex_unlock(&lk);
 		free(r);
-		a_store(&cb->__err, EAGAIN);
-		cb->__ret = -1;
-		errno = EAGAIN;
-		return -1;
+		return reject(cb, EAGAIN);
 	}
 	return 0;
 }
@@ -283,6 +285,7 @@ int lio_listio(int mode, struct aiocb *restrict const list[restrict], int n, str
 		int r = 0;
 		if (cb->aio_lio_opcode == LIO_READ) r = submit(cb, OP_READ);
 		else if (cb->aio_lio_opcode == LIO_WRITE) r = submit(cb, OP_WRITE);
+		else if (cb->aio_lio_opcode != LIO_NOP) r = reject(cb, EINVAL);
 		if (r) failed = 1;
 	}
 	if (mode == LIO_WAIT) {

@@ -5,6 +5,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "syscall.h"
+#include "libc.h"
 
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 {
@@ -23,8 +24,11 @@ weak_alias(mmap, mmap64);
 int munmap(void *addr, size_t len) { return (int)__sysret(SYS_munmap, addr, len); }
 int mprotect(void *addr, size_t len, int prot)
 {
-	/* POSIX lets addr be unaligned; round the range out to whole pages */
-	uintptr_t s = (uintptr_t)addr & -4096UL, e = ((uintptr_t)addr + len + 4095) & -4096UL;
+	/* POSIX lets addr be unaligned; round the range out to whole (kernel)
+	 * pages.  An empty range contains no page, so none may change. */
+	uintptr_t pg = __libc.page_size ? __libc.page_size : 4096;
+	uintptr_t s = (uintptr_t)addr & -pg;
+	uintptr_t e = len ? ((uintptr_t)addr + len + pg - 1) & -pg : s;
 	return (int)__sysret(SYS_mprotect, s, e - s, prot);
 }
 int msync(void *addr, size_t len, int flags) { return (int)__sysret_cp(SYS_msync, addr, len, flags); }

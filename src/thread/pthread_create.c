@@ -21,6 +21,7 @@
  */
 #include <errno.h>
 #include <limits.h>
+#include <sched.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <stdlib.h>
@@ -36,6 +37,14 @@ weak_alias(dummy_tcache, __tls_thread_exit);
 static int start(void *arg)
 {
 	struct pthread *self = arg;
+	if (self->start_wait) {
+		/* Still with every application signal blocked: no user code
+		 * runs before the creator has set the scheduling policy. */
+		int s;
+		while ((s = a_load(&self->start_wait)) == START_WAIT)
+			__futex_wait(&self->start_wait, START_WAIT, 1);
+		if (s == START_ABORT) for (;;) __syscall(SYS_exit, 0);
+	}
 	__restore_sigs(&self->sigmask);
 	pthread_exit(self->start(self->start_arg));
 	return 0;
@@ -146,6 +155,7 @@ int pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict attrp
 	td->detach_state = attr.__detach ? DT_DETACHED : DT_JOINABLE;
 	td->canary = self->canary;
 	td->locale = 0;
+	td->start_wait = attr.__inherit == PTHREAD_EXPLICIT_SCHED ? START_WAIT : START_GO;
 
 	/* The new thread starts with application signals blocked and
 	 * installs the creator's mask itself, so no handler can run on a
@@ -165,6 +175,28 @@ int pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict attrp
 		__restore_sigs(&set);
 		munmap(map, map_size);
 		return r == -EPERM ? EPERM : EAGAIN;
+	}
+	if (td->start_wait) {
+		/* PTHREAD_EXPLICIT_SCHED: apply the attribute's policy and
+		 * priority before the thread may run its start routine.  If
+		 * the kernel refuses (EPERM without the privilege, EINVAL for
+		 * a priority outside the policy's range), the thread exits
+		 * unseen and its mapping is released once the kernel has
+		 * cleared its tid. */
+		struct sched_param sp;
+		memset(&sp, 0, sizeof sp);
+		sp.sched_priority = attr.__sched_prio;
+		int e = (int)-__syscall(SYS_sched_setscheduler, td->tid, attr.__sched_policy, &sp);
+		a_store(&td->start_wait, e ? START_ABORT : START_GO);
+		__futex_wake(&td->start_wait, 1, 1);
+		if (e) {
+			__tl_unlock();
+			int tid;
+			while ((tid = td->tid)) __futex_wait(&td->tid, tid, 0);
+			__restore_sigs(&set);
+			munmap(map, map_size);
+			return e;
+		}
 	}
 	td->next = self->next;
 	td->prev = self;
@@ -198,16 +230,23 @@ hidden void __pthread_exit_internal(void *result)
 	__tls_thread_exit(self);
 	__malloc_thread_exit(self);
 
+	/* From here no signal handler may run on this thread: its TCB and
+	 * stack are about to disappear, and a handler calling an
+	 * async-signal-safe function that takes the list lock (pthread_kill)
+	 * must not find it held by its own thread.  SIGSYNCCALL stays
+	 * deliverable until the lock is held: a __synccall (set*id) holding
+	 * the lock waits for every listed thread, this one included, to run
+	 * its handler.  With the lock held no synccall is in progress. */
+	__block_app_sigs(&set);
 	__tl_lock();
+	__block_all_sigs(0);
 	if (__thread_count == 1) {
 		/* Last thread: the process terminates as if by exit(0). */
 		__tl_unlock();
+		__restore_sigs(&set);
 		exit(0);
 	}
 
-	/* From here no signal handler may run on this thread: its TCB and
-	 * stack are about to disappear. */
-	__block_all_sigs(&set);
 	self->prev->next = self->next;
 	self->next->prev = self->prev;
 	self->next = self->prev = self;

@@ -80,6 +80,60 @@ hidden void __init_libc(char **envp, char *pn)
 	__libc.secure = 1;
 }
 
+#ifndef SPFXD_SHARED
+#include "reloc.h"
+
+/* Static programs: no dynamic linker applies their IRELATIVE relocations
+ * (GNU indirect functions, target_clones).  A non-PIE program has them in
+ * .rela.iplt, delimited by linker-defined symbols; a static PIE has them
+ * among its dynamic relocations, which rcrt1 leaves for this point.  The
+ * resolvers may use the C runtime (TLS, getauxval, the stack-protector
+ * canary), so they run once __init_libc is done and before any
+ * constructor. */
+extern const Elf64_Rela __rela_iplt_start[] __attribute__((__weak__, __visibility__("hidden")));
+extern const Elf64_Rela __rela_iplt_end[] __attribute__((__weak__, __visibility__("hidden")));
+extern const Elf64_Dyn _DYNAMIC[] __attribute__((__weak__, __visibility__("hidden")));
+
+static void apply_irelative(const Elf64_Rela *r, size_t n, size_t base)
+{
+	for (; n; n--, r++)
+		if (ELF64_R_TYPE(r->r_info) == REL_IRELATIVE)
+			*(size_t *)(base + r->r_offset) = __ifunc_resolve(base + (size_t)r->r_addend, __libc.auxv);
+}
+
+static void static_irelative(void)
+{
+	/* a static PIE has a dynamic section (and _DYNAMIC is then defined:
+	 * the address of an undefined weak symbol is not reliably 0) */
+	size_t phdr = 0, phnum = 0, phent = sizeof(Elf64_Phdr), base = 0, dynamic = 0;
+	for (size_t *a = __libc.auxv; a[0]; a += 2) {
+		if (a[0] == AT_PHDR) phdr = a[1];
+		else if (a[0] == AT_PHNUM) phnum = a[1];
+		else if (a[0] == AT_PHENT) phent = a[1];
+	}
+	for (size_t i = 0; i < phnum; i++) {
+		const Elf64_Phdr *ph = (const void *)(phdr + i * phent);
+		if (ph->p_type == PT_DYNAMIC) {
+			base = (size_t)_DYNAMIC - ph->p_vaddr;
+			dynamic = 1;
+		}
+	}
+	if (!dynamic) {
+		apply_irelative(__rela_iplt_start, (size_t)(__rela_iplt_end - __rela_iplt_start), 0);
+		return;
+	}
+	size_t rela = 0, relasz = 0, jmprel = 0, pltrelsz = 0;
+	for (const Elf64_Dyn *d = _DYNAMIC; d->d_tag; d++) {
+		if (d->d_tag == DT_RELA) rela = d->d_un.d_ptr;
+		else if (d->d_tag == DT_RELASZ) relasz = d->d_un.d_val;
+		else if (d->d_tag == DT_JMPREL) jmprel = d->d_un.d_ptr;
+		else if (d->d_tag == DT_PLTRELSZ) pltrelsz = d->d_un.d_val;
+	}
+	if (rela) apply_irelative((const void *)(base + rela), relasz / sizeof(Elf64_Rela), base);
+	if (jmprel) apply_irelative((const void *)(base + jmprel), pltrelsz / sizeof(Elf64_Rela), base);
+}
+#endif
+
 static void call_fini(void *f)
 {
 	((void (*)(void))f)();
@@ -101,6 +155,9 @@ int __libc_start_main(int (*main)(int, char **, char **), int argc, char **argv,
 {
 	if (!__libc.initialized) {
 		__init_libc(argv + argc + 1, argv[0]);
+#ifndef SPFXD_SHARED
+		static_irelative();
+#endif
 		__libc.initialized = 1;
 	}
 	/* Compiler barrier: stage 2 must observe the initialized runtime. */

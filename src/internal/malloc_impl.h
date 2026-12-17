@@ -71,7 +71,7 @@ struct span {
 	uint16_t capacity;          /* objects that fit in the span */
 	uint8_t kind;
 	uint8_t cls;
-	uint8_t dirty;              /* free spans: pages may hold nonzero data */
+	uint8_t dirty;              /* free spans: D_* bits (malloc.c) */
 	uint8_t in_list;            /* linked into a partial list or a bin */
 	uint16_t start;             /* index of the span's first page */
 };
