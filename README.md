@@ -492,8 +492,8 @@ and dynamic:
 | `tests/math/ulp_check.py` | mpmath-verified accuracy of libm (86 function/range cases; the `long double` format is taken from the build) |
 | `tests/math/judge.py` | correct rounding of `exp exp2 log log2 log10 pow atan` in all four rounding modes (mpmath) |
 
-x86-64 and AArch64 each run 92 test programs/cases, including the
-dynamic-loading test once per TLS dialect. RISC-V 64 runs 91, because it
+x86-64 and AArch64 each run 94 test programs/cases, including the
+dynamic-loading test once per TLS dialect. RISC-V 64 runs 93, because it
 has only the traditional TLS dialect. All three currently pass every case;
 AArch64 and RISC-V run under qemu user-mode emulation (see their port
 sections).
@@ -797,7 +797,7 @@ documented error.
 | setjmp, signals | Yes, including `sigsetjmp`/`siglongjmp` and `ucontext`. |
 | pthreads with TLS, atomics | Yes: static and dynamic TLS, `<stdatomic.h>`, C11 threads. |
 | Locales / UTF-8, wide characters | Twenty CLDR locales with every category, Unicode Collation Algorithm with CLDR tailorings; Unicode classification tables. |
-| Automated tests (host libc only as oracle) | `make check`: 92/92 on x86-64; `make ARCH=aarch64 check`: 92/92 and `make ARCH=riscv64 check`: 91/91 under qemu. |
+| Automated tests (host libc only as oracle) | `make check`: 94/94 on x86-64; `make ARCH=aarch64 check`: 94/94 and `make ARCH=riscv64 check`: 93/93 under qemu. |
 | Benchmarks | `make bench`; results above. |
 | Audit with nm/readelf/objdump/ldd | `make audit`, `make ARCH=aarch64 audit` and `make ARCH=riscv64 audit`: 35/35 checks pass for each. |
 | Warnings fixed | The audit's full rebuild has no warnings. |
