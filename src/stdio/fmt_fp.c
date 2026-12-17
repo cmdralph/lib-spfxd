@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "stdio_impl.h"
+#include "locale_impl.h"
 
 #define LIMB 1000000000u
 #define MAX_LIMBS 1300
@@ -188,6 +189,29 @@ static void out_digits(FILE *f, const struct dec *x, int from, int to, int up, i
 	out(f, buf, (size_t)n);
 }
 
+/* The LC_NUMERIC radix character (one byte in every supported locale). */
+static void out_radix(FILE *f)
+{
+	out(f, __current_locale()->numeric->decimal_point, 1);
+}
+
+/* Integer digits [from, to) preceded by `lead` (a carried leading "1", or
+ * 0), with LC_NUMERIC thousands separators between the groups. */
+static void out_grouped(FILE *f, const struct dec *x, const char *lead, int from, int to,
+	int up, int carry, const struct __spfxd_lc_numeric *num)
+{
+	long n = (long)(to - from) + (lead != 0), i = 0;
+	size_t sl = strlen(num->thousands_sep);
+	if (lead) {
+		out(f, lead, 1);
+		i++;
+	}
+	for (int k = from; k < to; k++, i++) {
+		if (i && __group_boundary(num->grouping, n - i)) out(f, num->thousands_sep, sl);
+		out_digits(f, x, k, k + 1, up, carry);
+	}
+}
+
 static long pad_and_sign(FILE *f, int w, unsigned fl, char sign, long len, int pre)
 {
 	long total = len + (sign != 0);
@@ -206,6 +230,9 @@ static long pad_and_sign(FILE *f, int w, unsigned fl, char sign, long len, int p
 /* %e: one digit, point, p digits, exponent */
 static long fmt_e(FILE *f, const struct dec *x, int neg, char sign, int w, int p, unsigned fl, int upper)
 {
+	/* the field has at least p + 6 bytes ("d.", p digits, "e+dd"); fail
+	 * before p + 1 below can overflow */
+	if ((long)p + 6 > INT_MAX) return -1;
 	int carry = 0, up = round_up(x, p + 1, neg, &carry);
 	int X = x->D - 1 - x->frac;
 	int lead_one = up && carry < 0;
@@ -226,11 +253,11 @@ static long fmt_e(FILE *f, const struct dec *x, int neg, char sign, int w, int p
 	if (width < 0) return -1;
 	if (lead_one) {
 		out(f, "1", 1);
-		if (point) out(f, ".", 1);
+		if (point) out_radix(f);
 		repeat(f, '0', p);
 	} else {
 		out_digits(f, x, 0, 1, up, carry);
-		if (point) out(f, ".", 1);
+		if (point) out_radix(f);
 		out_digits(f, x, 1, p + 1, up, carry);
 	}
 	out(f, eb, (size_t)el);
@@ -242,17 +269,29 @@ static long fmt_e(FILE *f, const struct dec *x, int neg, char sign, int w, int p
 static long fmt_f(FILE *f, const struct dec *x, int neg, char sign, int w, int p, unsigned fl)
 {
 	int I = x->D - x->frac;                    /* digits before the point */
+	/* the field has at least max(I, 1) + p bytes, plus the point when
+	 * p > 0; fail before I + p below can overflow */
+	if ((long)(I > 0 ? I : 1) + (p > 0) + p > INT_MAX) return -1;
 	int carry = 0, up = round_up(x, I + p, neg, &carry);
 	int first = I > 0 ? 0 : I - 1;             /* position of the leading integer digit */
 	int lead_one = up && carry < first;
 	long ilen = (long)(I > 0 ? I : 1) + lead_one;
 	int point = p > 0 || (fl & FL_ALT);
-	long len = ilen + point + (long)p;
+	const struct __spfxd_lc_numeric *num = __current_locale()->numeric;
+	int group = (fl & FL_GROUP) && *num->thousands_sep && *num->grouping;
+	/* separators widen the field by their bytes, or by their characters
+	 * in the wide engine (FL_WIDE): len is in the units w counts */
+	long seps = group ? __group_count(num->grouping, ilen) * __sep_width(num->thousands_sep, fl) : 0;
+	long len = ilen + seps + point + (long)p;
 	long width = pad_and_sign(f, w, fl, sign, len, 1);
 	if (width < 0) return -1;
-	if (lead_one) out(f, "1", 1);
-	out_digits(f, x, first, I, up, carry);
-	if (point) out(f, ".", 1);
+	if (group) {
+		out_grouped(f, x, lead_one ? "1" : 0, first, I, up, carry, num);
+	} else {
+		if (lead_one) out(f, "1", 1);
+		out_digits(f, x, first, I, up, carry);
+	}
+	if (point) out_radix(f);
 	out_digits(f, x, I, I + p, up, carry);
 	pad_and_sign(f, w, fl, sign, len, 0);
 	return width;
@@ -275,9 +314,12 @@ static long fmt_g(FILE *f, const struct dec *x, int neg, char sign, int w, int p
 		}
 	}
 	if (X < P && X >= -4) {
-		int fp = (fl & FL_ALT) ? P - 1 - X : S - 1 - X;
+		/* P - 1 - X exceeds INT_MAX for P near INT_MAX and X < -1;
+		 * such a field is longer than INT_MAX anyway */
+		long fp = (fl & FL_ALT) ? (long)P - 1 - X : (long)S - 1 - X;
+		if (fp > INT_MAX) return -1;
 		if (fp < 0) fp = 0;
-		return fmt_f(f, x, neg, sign, w, fp, fl);
+		return fmt_f(f, x, neg, sign, w, (int)fp, fl);
 	}
 	return fmt_e(f, x, neg, sign, w, (fl & FL_ALT) ? P - 1 : S - 1, fl, upper);
 }
@@ -363,7 +405,7 @@ static long fmt_a(FILE *f, u128 m, int e, int is_zero, int neg, char sign,
 	body[bl++] = upper ? 'X' : 'x';
 	body[bl++] = hex[lead];
 	int fraction_digits = p > ndig ? p : ndig;
-	if (fraction_digits > 0 || (fl & FL_ALT)) body[bl++] = '.';
+	if (fraction_digits > 0 || (fl & FL_ALT)) body[bl++] = __current_locale()->numeric->decimal_point[0];
 	for (int i = 0; i < ndig; i++) body[bl++] = hex[(int)(frac >> (124 - 4 * i)) & 15];
 	long extra_zeros = fraction_digits - ndig;
 

@@ -8,7 +8,9 @@
 #define FE_OVERFLOW   0x08
 #define FE_UNDERFLOW  0x10
 #define FE_INEXACT    0x20
-#define FE_ALL_EXCEPT 0x3f
+/* ISO C exceptions only: the x87/SSE denormal-operand flag (__FE_DENORM)
+ * is not one of them, and must not be reported or unmasked with them. */
+#define FE_ALL_EXCEPT 0x3d
 
 #define FE_TONEAREST  0x000
 #define FE_DOWNWARD   0x400

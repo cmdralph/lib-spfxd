@@ -284,7 +284,10 @@ long double nanl(const char *s)
 long double fdiml(long double x, long double y)
 {
 	if (__builtin_isnan(x) || __builtin_isnan(y)) return x + y;
-	return x > y ? x - y : 0.0L;
+	if (!(x > y)) return 0.0L;
+	long double r = x - y;
+	if (__builtin_isinf(r) && !__builtin_isinf(x) && !__builtin_isinf(y)) errno = ERANGE;
+	return r;
 }
 
 long double fmaxl(long double x, long double y)
@@ -542,8 +545,12 @@ static void unpack(long double x, int *s, u128 *m, int *e)
 
 long double fmal(long double x, long double y, long double z)
 {
-	if (!__builtin_isfinite(x) || !__builtin_isfinite(y) || !__builtin_isfinite(z) || x == 0 || y == 0)
+	if (!__builtin_isfinite(x) || !__builtin_isfinite(y) || !__builtin_isfinite(z) || x == 0 || y == 0) {
+		/* the exact product of finite x, y is finite: an infinite z is
+		 * the result (x * y might round to the opposite infinity) */
+		if (__builtin_isfinite(x) && __builtin_isfinite(y) && __builtin_isinf(z)) return z;
 		return x * y + z;
+	}
 	int sx, sy, sz, ex, ey, ez;
 	u128 mx, my, mz;
 	unpack(x, &sx, &mx, &ex);
@@ -688,7 +695,7 @@ static long double rem_core(long double ax, long double ay, unsigned *q)
 long double fmodl(long double x, long double y)
 {
 	if (__builtin_isnan(x) || __builtin_isnan(y)) return x + y;
-	if (__builtin_isinf(x) || y == 0) return __math_invalidl(x * y);
+	if (__builtin_isinf(x) || y == 0) return __math_invalidl(y != 0 ? x : y);
 	if (__builtin_isinf(y)) return x;
 	long double ax = fabsl(x), ay = fabsl(y);
 	if (ax < ay) return x;
@@ -700,7 +707,7 @@ long double remquol(long double x, long double y, int *quo)
 {
 	*quo = 0;
 	if (__builtin_isnan(x) || __builtin_isnan(y)) return x + y;
-	if (__builtin_isinf(x) || y == 0) return __math_invalidl(x * y);
+	if (__builtin_isinf(x) || y == 0) return __math_invalidl(y != 0 ? x : y);
 	if (__builtin_isinf(y)) return x;
 	long double ax = fabsl(x), ay = fabsl(y), r;
 	unsigned q = 0;
@@ -1342,7 +1349,12 @@ long double coshl(long double x)
 {
 	long double a = fabsl(x);
 	if (!__builtin_isfinite(x)) return x * x;
-	if (a < 0x1p-57L) return 1.0L + a;
+	if (a < 0x1p-57L) {
+		/* cosh a = 1 + a^2/2 with 0 < a^2/2 < 2^-115, below half an ulp
+		 * of 1: any addend in that range rounds the same in every mode,
+		 * and a fixed one cannot underflow as a^2 can */
+		return a == 0 ? 1.0L : 1.0L + 0x1p-200L;
+	}
 	if (a < 0.5L) {
 		long double e = expm1l(a);
 		return 1.0L + (e * e) / (2.0L * (e + 1.0L));

@@ -7,7 +7,8 @@
  *   uc_mcontext.regs[n]    184 + 8n
  *   uc_mcontext.sp / pc    432 / 440
  *   uc_mcontext.__reserved 464: an FPSIMD record as the kernel writes it
- *                          (magic, size, fpsr, fpcr, v0..v31 from 480)
+ *                          (magic, size, fpsr, fpcr, v0..v31 from 480),
+ *                          then the null record ending the list (992)
  *
  * getcontext saves the callee-saved registers (x19-x30, d8-d15 as part of
  * v8-v15), sp, the return address as pc, FPSR/FPCR and the signal mask; a
@@ -47,6 +48,7 @@ getcontext:
 	stp q10, q11, [x0, #V(10)]
 	stp q12, q13, [x0, #V(12)]
 	stp q14, q15, [x0, #V(14)]
+	str xzr, [x0, #(FPREC + 528)] /* null record {magic 0, size 0} ends the list */
 	/* rt_sigprocmask(SIG_BLOCK, NULL, &uc_sigmask, 8) */
 	mov x9, x0
 	add x2, x0, #SIGMASK

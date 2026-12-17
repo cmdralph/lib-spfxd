@@ -53,7 +53,13 @@ int clock_settime(clockid_t clk, const struct timespec *ts)
 
 int clock_nanosleep(clockid_t clk, int flags, const struct timespec *req, struct timespec *rem)
 {
+	static const struct timespec epoch;
 	if (clk == CLOCK_THREAD_CPUTIME_ID) return EINVAL;
+	/* An absolute time before the Epoch is valid and already past (no
+	 * clock reads negative); the kernel would reject it with EINVAL. */
+	if ((flags & TIMER_ABSTIME) && req && req->tv_sec < 0
+	    && (unsigned long)req->tv_nsec < 1000000000UL)
+		req = &epoch;
 	return (int)-__syscall_cp(SYS_clock_nanosleep, clk, flags, req, rem);
 }
 
@@ -126,6 +132,10 @@ int adjtime(const struct timeval *in, struct timeval *out)
 		}
 		tx.offset = in->tv_sec * 1000000 + in->tv_usec;
 		tx.modes = 0x8001;   /* ADJ_OFFSET_SINGLESHOT */
+	} else {
+		/* ADJ_OFFSET_SS_READ: the outstanding adjtime slew; with modes
+		 * 0 the kernel would report the NTP PLL offset instead */
+		tx.modes = 0xa001;
 	}
 	if (__syscall_ret((unsigned long)__syscall(SYS_adjtimex, &tx)) < 0) return -1;
 	if (out) {

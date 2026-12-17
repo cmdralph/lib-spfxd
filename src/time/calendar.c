@@ -11,14 +11,6 @@
 #include <limits.h>
 #include "time_impl.h"
 
-hidden const char __weekday_names[7][10] = {
-	"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
-};
-hidden const char __month_names[12][10] = {
-	"January", "February", "March", "April", "May", "June", "July",
-	"August", "September", "October", "November", "December"
-};
-
 static int64_t floordiv(int64_t a, int64_t b)
 {
 	int64_t q = a / b;

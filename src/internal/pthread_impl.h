@@ -84,7 +84,12 @@ struct pthread {
 	unsigned char pp_boosted;
 	int pp_base;
 	unsigned short pp_count[100];
+	/* PTHREAD_EXPLICIT_SCHED: the new thread waits here while its creator
+	 * applies the attribute's policy (START_WAIT -> START_GO/START_ABORT) */
+	volatile int start_wait;
 };
+
+enum { START_GO, START_WAIT, START_ABORT };
 
 /* Bias of dtv-relative TLS offsets (DTPREL relocations hold the offset
  * minus this; __tls_get_addr adds it back).  Nonzero on RISC-V. */

@@ -110,6 +110,12 @@ hidden int __vfprintf_core(FILE *, const char *, __builtin_va_list);
 hidden int __vfscanf_core(FILE *, const char *, __builtin_va_list);
 hidden int __vfwprintf_core(FILE *, const wchar_t *, __builtin_va_list);
 hidden int __vfwscanf_core(FILE *, const wchar_t *, __builtin_va_list);
+/* The same engines with a multibyte format, in byte mode (wide == 0) or in
+ * the wide mode the fwprintf/fwscanf families use (wide == 1): counts,
+ * field widths and precisions are then in characters, not bytes. */
+hidden int __vfprintf_engine(FILE *, const char *, __builtin_va_list, int wide);
+hidden int __vfscanf_engine(FILE *, const char *, __builtin_va_list, int wide);
+hidden int __vsscanf_engine(const char *, const char *, __builtin_va_list, int wide);
 
 /* character I/O fast paths (stream already locked) */
 static __inline int getc_fast(FILE *f)
@@ -137,10 +143,17 @@ extern hidden FILE __stdin_FILE, __stdout_FILE, __stderr_FILE;
 #define FL_PLUS   (1U << 4)   /* + */
 #define FL_GROUP  (1U << 5)   /* ' */
 #define FL_LDBL   (1U << 6)   /* argument was long double (for %a layout) */
+#define FL_WIDE   (1U << 7)   /* fwprintf engine: widths and counts in characters */
 
 /* floating point conversion shared by printf, scanf, strtod, ecvt */
 hidden int __fmt_fp(FILE *, long double, int, int, unsigned, int);
 hidden long double __strtold_internal(const char *, char **, int prec);
+hidden long double __strtold_dp(const char *, char **, int prec, char dp);
 hidden long double __scan_float(FILE *, int prec, int *ok);
+
+/* digit grouping (src/stdio/grouping.c) */
+hidden int __group_boundary(const char *grouping, long k);
+hidden long __group_count(const char *grouping, long ndigits);
+hidden long __sep_width(const char *sep, unsigned fl);
 
 #endif

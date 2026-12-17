@@ -56,11 +56,40 @@
 #define ERA_D_T_FMT 0x20030
 #define ERA_T_FMT 0x20031
 #define CODESET 14
+/* POSIX.1-2024: stand-alone (nominative) month names */
+#define ALTMON_1 0x20040
+#define ALTMON_2 0x20041
+#define ALTMON_3 0x20042
+#define ALTMON_4 0x20043
+#define ALTMON_5 0x20044
+#define ALTMON_6 0x20045
+#define ALTMON_7 0x20046
+#define ALTMON_8 0x20047
+#define ALTMON_9 0x20048
+#define ALTMON_10 0x20049
+#define ALTMON_11 0x2004A
+#define ALTMON_12 0x2004B
+#define ABALTMON_1 0x20050
+#define ABALTMON_2 0x20051
+#define ABALTMON_3 0x20052
+#define ABALTMON_4 0x20053
+#define ABALTMON_5 0x20054
+#define ABALTMON_6 0x20055
+#define ABALTMON_7 0x20056
+#define ABALTMON_8 0x20057
+#define ABALTMON_9 0x20058
+#define ABALTMON_10 0x20059
+#define ABALTMON_11 0x2005A
+#define ABALTMON_12 0x2005B
 #define CRNCYSTR 0x4000F
 #define RADIXCHAR 0x10000
 #define THOUSEP 0x10001
 #define YESEXPR 0x50000
 #define NOEXPR 0x50001
+#if defined(__SPFXD_GNU) || defined(__SPFXD_BSD)
+#define YESSTR 0x50002
+#define NOSTR 0x50003
+#endif
 
 __SPFXD_BEGIN_DECLS
 char *nl_langinfo(nl_item);

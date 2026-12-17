@@ -32,7 +32,8 @@ static void exec_script(const char *file, char *const argv[], char *const envp[]
 {
 	size_t argc = 0;
 	while (argv[argc]) argc++;
-	char **nargv = __builtin_alloca((argc + 2) * sizeof *nargv);
+	/* "sh", file, argv[1..argc-1], NULL; with argc == 0 still three */
+	char **nargv = __builtin_alloca(((argc ? argc : 1) + 2) * sizeof *nargv);
 	nargv[0] = (char *)"sh";
 	nargv[1] = (char *)file;
 	for (size_t i = 1; i <= argc; i++) nargv[i + 1] = argv[i];

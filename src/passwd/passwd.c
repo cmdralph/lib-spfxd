@@ -121,6 +121,9 @@ struct passwd *getpwnam(const char *name) { return pw_lookup(name, 0); }
 struct passwd *getpwuid(uid_t uid) { return pw_lookup(0, uid); }
 
 static FILE *pw_iter;
+/* The passwd record returned by getpwent/fgetpwent points into this line;
+ * the group iterator has its own (POSIX lets only passwd calls overwrite
+ * the passwd record). */
 static char *iter_line;
 static size_t iter_cap;
 
@@ -258,6 +261,8 @@ struct group *getgrnam(const char *name) { return gr_lookup(name, 0); }
 struct group *getgrgid(gid_t gid) { return gr_lookup(0, gid); }
 
 static FILE *gr_iter;
+static char *gr_line;
+static size_t gr_cap;
 
 void setgrent(void) { if (gr_iter) rewind(gr_iter); }
 void endgrent(void) { if (gr_iter) fclose(gr_iter); gr_iter = 0; }
@@ -269,9 +274,9 @@ struct group *getgrent(void)
 		gr_size = 1024;
 		if (!(gr_buf = malloc(gr_size))) return 0;
 	}
-	while (getline(&iter_line, &iter_cap, gr_iter) >= 0) {
+	while (getline(&gr_line, &gr_cap, gr_iter) >= 0) {
 		int e;
-		while ((e = parse_gr(iter_line, &gr_static, gr_buf, gr_size)) == ERANGE) {
+		while ((e = parse_gr(gr_line, &gr_static, gr_buf, gr_size)) == ERANGE) {
 			char *n = realloc(gr_buf, gr_size * 2);
 			if (!n) return 0;
 			gr_buf = n;
@@ -282,24 +287,39 @@ struct group *getgrent(void)
 	return 0;
 }
 
+/* Reads /etc/group through its own stream and line buffer: `user` often
+ * points into a static passwd or group record, and the caller may be in
+ * the middle of its own getgrent() iteration. */
 int getgrouplist(const char *user, gid_t gid, gid_t *groups, int *ngroups)
 {
 	int n = 0, max = *ngroups;
-	struct group *g;
+	char *line = 0;
+	size_t cap = 0, ul = strlen(user);
 	if (n < max) groups[n] = gid;
 	n++;
-	endgrent();
-	while ((g = getgrent())) {
-		if (g->gr_gid == gid) continue;
-		for (char **m = g->gr_mem; *m; m++) {
-			if (!strcmp(*m, user)) {
-				if (n < max) groups[n] = g->gr_gid;
+	FILE *f = fopen("/etc/group", "re");
+	while (f && getline(&line, &cap, f) >= 0) {
+		/* name:passwd:gid:member,member,... */
+		line[strcspn(line, "\n")] = 0;
+		char *c1 = strchr(line, ':'), *c2 = c1 ? strchr(c1 + 1, ':') : 0;
+		char *c3 = c2 ? strchr(c2 + 1, ':') : 0, *e;
+		if (!c3) continue;
+		*c3 = 0;
+		unsigned long g = strtoul(c2 + 1, &e, 10);
+		if (*e || e == c2 + 1 || g > UINT_MAX || (gid_t)g == gid) continue;
+		for (char *m = c3 + 1; *m;) {
+			size_t l = strcspn(m, ",:");
+			if (l == ul && !memcmp(m, user, l)) {
+				if (n < max) groups[n] = (gid_t)g;
 				n++;
 				break;
 			}
+			if (m[l] != ',') break;
+			m += l + 1;
 		}
 	}
-	endgrent();
+	free(line);
+	if (f) fclose(f);
 	*ngroups = n;
 	return n > max ? -1 : n;
 }

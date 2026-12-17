@@ -69,11 +69,11 @@ ssize_t readlink(const char *restrict path, char *restrict buf, size_t n)
 
 ssize_t readlinkat(int fd, const char *restrict path, char *restrict buf, size_t n)
 {
-	char dummy[1];
+	/* Linux rejects a zero-sized buffer with EINVAL: nothing could be
+	 * placed in it, so no count can be returned */
 	if (!n) {
-		/* POSIX treats bufsize 0 as an error; Linux would return EINVAL */
-		buf = dummy;
-		n = 1;
+		errno = EINVAL;
+		return -1;
 	}
 	return __sysret(SYS_readlinkat, fd, path, buf, n);
 }

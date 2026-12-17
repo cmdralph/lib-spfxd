@@ -138,8 +138,9 @@ int feholdexcept(fenv_t *env)
 {
 	fegetenv(env);
 	feclearexcept(FE_ALL_EXCEPT);
-	set_cw(get_cw() | FE_ALL_EXCEPT);
-	set_mxcsr(get_mxcsr() | FE_ALL_EXCEPT << 7);
+	/* non-stop mode: mask every trap, the denormal-operand one included */
+	set_cw(get_cw() | FE_ALL_EXCEPT | __FE_DENORM);
+	set_mxcsr(get_mxcsr() | (FE_ALL_EXCEPT | __FE_DENORM) << 7);
 	return 0;
 }
 

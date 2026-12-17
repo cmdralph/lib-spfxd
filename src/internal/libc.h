@@ -55,6 +55,8 @@ struct libc_state {
 	unsigned long hwcap;
 	const char *progname;
 	uintptr_t secret;          /* per-process random value for pointer hardening */
+	int argc;                  /* main's arguments: wordexp's positional parameters */
+	char **argv;
 };
 
 extern hidden struct libc_state __libc;

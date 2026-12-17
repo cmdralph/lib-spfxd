@@ -8,3 +8,4 @@ bench/out/
 /build-*/
 /lib-*/
 /tests/out-*/
+__pycache__/

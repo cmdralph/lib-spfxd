@@ -21,7 +21,4 @@ hidden void __tz_local(int64_t t, long *gmtoff, int *isdst, const char **abbr,
 hidden int64_t __tz_mktime(struct tm *tm, int64_t local_secs);
 extern hidden const char *__tz_utc_name;
 
-extern hidden const char __weekday_names[7][10];
-extern hidden const char __month_names[12][10];
-
 #endif

@@ -56,7 +56,8 @@ double fmod(double x, double y)
 	uint64_t ux = asuint64(x), uy = asuint64(y);
 	uint64_t ax = ux & ~(1ULL << 63), ay = uy & ~(1ULL << 63);
 	if (__builtin_isnan(x) || __builtin_isnan(y)) return x + y;
-	if (ax >= 0x7ff0000000000000ULL || !ay) return __math_invalid(x * y);
+	/* the argument must not be a NaN (inf * 0 is) or errno is not set */
+	if (ax >= 0x7ff0000000000000ULL || !ay) return __math_invalid(ay ? x : y);
 	if (ax < ay) return x;
 	uint32_t q;
 	double r = mod_core(ax, ay, &q);
@@ -70,7 +71,8 @@ double remquo(double x, double y, int *quo)
 	int neg = (int)(ux >> 63), qneg = (int)((ux ^ uy) >> 63);
 	*quo = 0;
 	if (__builtin_isnan(x) || __builtin_isnan(y)) return x + y;
-	if (ax >= 0x7ff0000000000000ULL || !ay) return __math_invalid(x * y);
+	/* the argument must not be a NaN (inf * 0 is) or errno is not set */
+	if (ax >= 0x7ff0000000000000ULL || !ay) return __math_invalid(ay ? x : y);
 	double fx = asdouble(ax), fy = asdouble(ay), r;
 	uint32_t q = 0;
 	if (ax < ay) r = fx;

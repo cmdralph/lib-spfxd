@@ -36,6 +36,24 @@ CT CF(cproj)(CT z)
 	return z;
 }
 
+/* m e^a k for |m| <= 1, k = 1 or 1/2 and a > T_EXP_STEP, where e^a
+ * alone overflows although the product may not: e^a is applied as up to
+ * two factors e^t (t = T_EXP_STEP, the first one carrying k, exactly) and
+ * a last e^(a - nt), where a - nt is exact.  Once m has met a factor e^t
+ * it is far from the subnormal range, and a further product can only
+ * overflow when the result does. */
+static T CF(exp_mul)(T m, T a, T k)
+{
+	T et = F(exp)(T_EXP_STEP);
+	m *= et * k;
+	a -= T_EXP_STEP;
+	if (a > T_EXP_STEP) {
+		m *= et;
+		a -= T_EXP_STEP;
+	}
+	return m * F(exp)(a);
+}
+
 CT CF(cexp)(CT z)
 {
 	T x = __real__ z, y = __imag__ z;
@@ -50,10 +68,9 @@ CT CF(cexp)(CT z)
 	if (__builtin_isnan(x)) return mk(x, y == 0 ? y : x);
 	T s, c;
 	F(sincos)(y, &s, &c);
-	if (x > C(700.0)) {
-		/* exp(x) may overflow while exp(x) cos(y) does not */
-		T e = F(exp)(x * C(0.5));
-		return mk(c * e * e, s * e * e);
+	if (x > T_EXP_OFLOW) {
+		/* exp(x) overflows while exp(x) cos(y) may not */
+		return mk(CF(exp_mul)(c, x, C(1.0)), CF(exp_mul)(s, x, C(1.0)));
 	}
 	T e = F(exp)(x);
 	return mk(e * c, e * s);
@@ -108,24 +125,43 @@ CT CF(csqrt)(CT z)
 CT CF(csinh)(CT z)
 {
 	T x = __real__ z, y = __imag__ z;
-	if (y == 0 && !__builtin_isnan(x)) return mk(F(sinh)(x), y);
+	/* Im = cosh(x) sin(+-0) = +-0 also for a NaN x (G.6.2.5) */
+	if (y == 0) return mk(F(sinh)(x), y);
 	if (x == 0 && !__builtin_isfinite(y)) return mk(x, y - y);
 	if (__builtin_isinf(x) && !__builtin_isfinite(y)) return mk(x, y - y);
 	T s, c;
 	F(sincos)(y, &s, &c);
-	if (__builtin_isinf(x)) return mk(F(copysign)(x, c), F(copysign)(x, s));
+	if (__builtin_isinf(x)) {
+		/* sinh(+-inf) = +-inf, cosh(+-inf) = +inf; cos y and sin y are
+		 * nonzero, the copysigns avoid inf * 0 all the same */
+		T re = F(copysign)(F(fabs)(x), c);
+		return mk(x < 0 ? -re : re, F(copysign)(F(fabs)(x), s));
+	}
+	T ax = F(fabs)(x);
+	if (ax > T_SINH_OFLOW) {
+		/* sinh x overflows; sinh x = +-cosh x = +-e^|x|/2 to working precision */
+		T re = CF(exp_mul)(c, ax, C(0.5));
+		return mk(x < 0 ? -re : re, CF(exp_mul)(s, ax, C(0.5)));
+	}
 	return mk(F(sinh)(x) * c, F(cosh)(x) * s);
 }
 
 CT CF(ccosh)(CT z)
 {
 	T x = __real__ z, y = __imag__ z;
-	if (y == 0 && !__builtin_isnan(x)) return mk(F(cosh)(x), x * y);
+	/* Im = sinh(x) sin(+-0): a zero with sign(x) sign(y), also for an
+	 * infinite x (inf * 0 would be a NaN) and a NaN x (G.6.2.4) */
+	if (y == 0) return mk(F(cosh)(x), F(copysign)(C(0.0), x) * y);
 	if (x == 0 && !__builtin_isfinite(y)) return mk(y - y, C(0.0));
 	if (__builtin_isinf(x) && !__builtin_isfinite(y)) return mk(F(fabs)(x), y - y);
 	T s, c;
 	F(sincos)(y, &s, &c);
 	if (__builtin_isinf(x)) return mk(F(copysign)(F(fabs)(x), c), F(copysign)(F(fabs)(x), s) * (x < 0 ? -1 : 1));
+	T ax = F(fabs)(x);
+	if (ax > T_SINH_OFLOW) {
+		T im = CF(exp_mul)(s, ax, C(0.5));
+		return mk(CF(exp_mul)(c, ax, C(0.5)), x < 0 ? -im : im);
+	}
 	return mk(F(cosh)(x) * c, F(sinh)(x) * s);
 }
 
@@ -252,7 +288,8 @@ CT CF(catanh)(CT z)
 	if (ax > T_BIG || ay > T_BIG) {
 		/* Re = x / |z|^2 (tiny), Im = +-pi/2 */
 		T re;
-		if (ax >= ay) re = C(1.0) / (x + (y / x) * y);
+		if (__builtin_isinf(x) || __builtin_isinf(y)) re = F(copysign)(C(0.0), x);   /* G.6.2.3; inf/inf is NaN */
+		else if (ax >= ay) re = C(1.0) / (x + (y / x) * y);
 		else re = (x / y) / y / (1 + (x / y) * (x / y));
 		return mk(re, F(copysign)(T_PIO2, y));
 	}

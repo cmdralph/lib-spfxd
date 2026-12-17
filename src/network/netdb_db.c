@@ -7,6 +7,7 @@
  * built-in table of the common protocols is used.
  */
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <stdio.h>
@@ -84,13 +85,17 @@ static int serv_search(const char *name, int port, const char *proto, struct ser
                        char *buf, size_t len, struct servent **res)
 {
 	*res = 0;
-	size_t need = MAXALIAS * sizeof(char *) + 512;
+	/* the alias array is aligned inside buf; that padding counts too */
+	size_t pad = (size_t)(-(uintptr_t)buf & 7);
+	size_t need = pad + MAXALIAS * sizeof(char *) + 512;
 	if (len < need) return ERANGE;
-	char **aliases = (char **)(((uintptr_t)buf + 7) & ~(uintptr_t)7);
+	char **aliases = (char **)(buf + pad);
 	char *line = (char *)(aliases + MAXALIAS);
+	size_t linelen = len - pad - MAXALIAS * sizeof(char *);
+	if (linelen > INT_MAX) linelen = INT_MAX;
 	FILE *f = fopen("/etc/services", "re");
 	if (!f) return errno;
-	while (next_serv(f, se, line, 512, aliases)) {
+	while (next_serv(f, se, line, linelen, aliases)) {
 		if (proto && strcmp(proto, se->s_proto)) continue;
 		if (name) {
 			int m = !strcmp(se->s_name, name);

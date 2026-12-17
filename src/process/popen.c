@@ -3,14 +3,20 @@
 #include <fcntl.h>
 #include <paths.h>
 #include <spawn.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "stdio_impl.h"
 #include "lock.h"
 
+/* Streams the child must not inherit (POSIX: every stream of an earlier
+ * popen still open in the parent is closed in a new popen child).  The
+ * table grows as needed: a stream left out of it would leak its pipe into
+ * every later child and could keep pclose waiting for an EOF forever. */
 static volatile int popen_lock;
-static FILE *popen_list[64];   /* streams the child must not inherit */
+static FILE **popen_list;
+static size_t popen_n, popen_cap;
 
 FILE *popen(const char *cmd, const char *mode)
 {
@@ -35,9 +41,20 @@ FILE *popen(const char *cmd, const char *mode)
 
 	int e = posix_spawn_file_actions_init(&fa);
 	__lock_always(&popen_lock);
-	/* POSIX: streams from earlier popen calls are closed in the child */
-	for (size_t i = 0; !e && i < sizeof popen_list / sizeof *popen_list; i++)
-		if (popen_list[i]) e = posix_spawn_file_actions_addclose(&fa, popen_list[i]->fd);
+	/* make room first, so the stream is always recorded once its child
+	 * exists */
+	if (!e && popen_n == popen_cap) {
+		size_t cap = popen_cap ? 2 * popen_cap : 16;
+		FILE **n = realloc(popen_list, cap * sizeof *n);
+		if (n) {
+			popen_list = n;
+			popen_cap = cap;
+		} else {
+			e = ENOMEM;
+		}
+	}
+	for (size_t i = 0; !e && i < popen_n; i++)
+		e = posix_spawn_file_actions_addclose(&fa, popen_list[i]->fd);
 	if (!e) e = posix_spawn_file_actions_adddup2(&fa, p[1 - op], 1 - op);
 	if (!e) {
 		char *argv[] = { (char *)"sh", (char *)"-c", (char *)cmd, 0 };
@@ -45,11 +62,7 @@ FILE *popen(const char *cmd, const char *mode)
 	}
 	posix_spawn_file_actions_destroy(&fa);
 	if (!e) {
-		for (size_t i = 0; i < sizeof popen_list / sizeof *popen_list; i++)
-			if (!popen_list[i]) {
-				popen_list[i] = f;
-				break;
-			}
+		popen_list[popen_n++] = f;
 		f->pipe_pid = pid;
 	}
 	__unlock_always(&popen_lock);
@@ -68,8 +81,11 @@ int pclose(FILE *f)
 	int status;
 	pid_t pid = f->pipe_pid;
 	__lock_always(&popen_lock);
-	for (size_t i = 0; i < sizeof popen_list / sizeof *popen_list; i++)
-		if (popen_list[i] == f) popen_list[i] = 0;
+	for (size_t i = 0; i < popen_n; i++)
+		if (popen_list[i] == f) {
+			popen_list[i] = popen_list[--popen_n];
+			break;
+		}
 	__unlock_always(&popen_lock);
 	fclose(f);
 	while (waitpid(pid, &status, 0) < 0) {

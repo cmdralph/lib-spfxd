@@ -19,8 +19,9 @@
 
 static always_inline float expf_body(int F, float x)
 {
-	/* e^x is a normal float for x in (-87.33, 88.72) */
-	if (likely(x > -87.3f && x < 88.7f)) {
+	/* e^x is a normal float for x in (-87.33, 88.72); quiet compares so
+	 * a NaN falls through without raising invalid */
+	if (likely(__builtin_isgreater(x, -87.3f) && __builtin_isless(x, 88.7f))) {
 		double hi, lo, eps;
 		int s = exp_fast_core_f(F, x, 0.0, &hi, &lo, &eps);
 		double y = scale_normal(hi + lo, s);
@@ -31,7 +32,7 @@ static always_inline float expf_body(int F, float x)
 
 static always_inline float exp2f_body(int F, float x)
 {
-	if (likely(x > -126.0f && x < 127.9f)) {
+	if (likely(__builtin_isgreater(x, -126.0f) && __builtin_isless(x, 127.9f))) {
 		/* x ln2 as an exact product plus the constant's tail */
 		dd_t t = two_prod_f(F, x, __ln2[0]);
 		t.lo += x * __ln2[1];

@@ -7,6 +7,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "libc.h"
+#include "locale_impl.h"
 
 
 #define VALID(c) ((c) < 0x110000)
@@ -23,8 +24,23 @@ int iswprint(wint_t c) { return VALID(c) && __uni_print(c); }
 int iswpunct(wint_t c) { return VALID(c) && __uni_punct(c); }
 int iswspace(wint_t c) { return VALID(c) && __uni_space(c); }
 int iswxdigit(wint_t c) { return c - '0' < 10 || (c | 32) - 'a' < 6; }
-wint_t towlower(wint_t c) { return VALID(c) ? __uni_tolower(c) : c; }
-wint_t towupper(wint_t c) { return VALID(c) ? __uni_toupper(c) : c; }
+
+/* Case mapping is Unicode's simple mapping, except that the Turkic
+ * locales (tr) pair dotted i with U+0130 and dotless I with U+0131. */
+static wint_t lower(wint_t c, const struct __spfxd_locale *L)
+{
+	if (c == 'I' && L->turkic) return 0x131;
+	return VALID(c) ? __uni_tolower(c) : c;
+}
+
+static wint_t upper(wint_t c, const struct __spfxd_locale *L)
+{
+	if (c == 'i' && L->turkic) return 0x130;
+	return VALID(c) ? __uni_toupper(c) : c;
+}
+
+wint_t towlower(wint_t c) { return lower(c, __current_locale()); }
+wint_t towupper(wint_t c) { return upper(c, __current_locale()); }
 
 enum { WC_ALNUM = 1, WC_ALPHA, WC_BLANK, WC_CNTRL, WC_DIGIT, WC_GRAPH, WC_LOWER,
 	WC_PRINT, WC_PUNCT, WC_SPACE, WC_UPPER, WC_XDIGIT };
@@ -87,8 +103,13 @@ int iswspace_l(wint_t c, locale_t l) { return iswspace(c); }
 int iswupper_l(wint_t c, locale_t l) { return iswupper(c); }
 int iswxdigit_l(wint_t c, locale_t l) { return iswxdigit(c); }
 int iswctype_l(wint_t c, wctype_t t, locale_t l) { return iswctype(c, t); }
-wint_t towlower_l(wint_t c, locale_t l) { return towlower(c); }
-wint_t towupper_l(wint_t c, locale_t l) { return towupper(c); }
+wint_t towlower_l(wint_t c, locale_t l) { return lower(c, __locale_arg(l)); }
+wint_t towupper_l(wint_t c, locale_t l) { return upper(c, __locale_arg(l)); }
 wctype_t wctype_l(const char *s, locale_t l) { return wctype(s); }
-wint_t towctrans_l(wint_t c, wctrans_t t, locale_t l) { return towctrans(c, t); }
+wint_t towctrans_l(wint_t c, wctrans_t t, locale_t l)
+{
+	if (t == &trans_upper) return towupper_l(c, l);
+	if (t == &trans_lower) return towlower_l(c, l);
+	return c;
+}
 wctrans_t wctrans_l(const char *s, locale_t l) { return wctrans(s); }

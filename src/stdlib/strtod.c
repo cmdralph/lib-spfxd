@@ -31,6 +31,7 @@
 #include <string.h>
 #include <locale.h>
 #include "stdio_impl.h"
+#include "locale_impl.h"
 
 /* ---------------------------------------------------------------------- */
 /* minimal big integers (base 2^32, little-endian)                         */
@@ -424,7 +425,7 @@ static int eisel_lemire(uint64_t w, long q, double *out)
 
 /*
  * digits: first significant digit; ndig significant digits are taken from
- * the string (skipping one '.'), value = D * 10^e10, sticky = discarded
+ * the string (skipping the radix character), value = D * 10^e10, sticky = discarded
  * nonzero digits.
  */
 static long double decimal_to_fp(const char *digits, int ndig, long e10, int sticky,
@@ -438,7 +439,7 @@ static long double decimal_to_fp(const char *digits, int ndig, long e10, int sti
 		uint64_t D = 0;
 		const char *p = digits;
 		for (int i = 0; i < ndig; p++) {
-			if (*p == '.') continue;
+			if (*p - '0' >= 10u) continue;   /* the radix character */
 			D = D * 10 + (uint64_t)(*p - '0');
 			i++;
 		}
@@ -511,7 +512,7 @@ static long double decimal_to_fp(const char *digits, int ndig, long e10, int sti
 		uint32_t chunk = 0, mul = 1;
 		int k = left < 9 ? left : 9;
 		for (int i = 0; i < k; p++) {
-			if (*p == '.') continue;
+			if (*p - '0' >= 10u) continue;   /* the radix character */
 			chunk = chunk * 10 + (uint32_t)(*p - '0');
 			mul *= 10;
 			i++;
@@ -596,7 +597,8 @@ static int parse_exp(const char *s, long *out)
 	return (int)(p - s);
 }
 
-hidden long double __strtold_internal(const char *restrict s0, char **restrict end, int prec)
+/* dp: the radix character of the locale (LC_NUMERIC decimal_point) */
+hidden long double __strtold_dp(const char *restrict s0, char **restrict end, int prec, char dp)
 {
 	const char *s = s0;
 	int neg = 0, n;
@@ -624,7 +626,7 @@ hidden long double __strtold_internal(const char *restrict s0, char **restrict e
 	}
 
 	if (s[0] == '0' && (s[1] | 32) == 'x' &&
-	    (hexval((unsigned char)s[2]) >= 0 || (s[2] == '.' && hexval((unsigned char)s[3]) >= 0))) {
+	    (hexval((unsigned char)s[2]) >= 0 || (s[2] == dp && hexval((unsigned char)s[3]) >= 0))) {
 		/* hexadecimal significand */
 		const char *p = s + 2;
 		unsigned __int128 m = 0;   /* room for 64 significant bits plus guard bits */
@@ -632,7 +634,7 @@ hidden long double __strtold_internal(const char *restrict s0, char **restrict e
 		int sticky = 0, seen_point = 0, any = 0;
 		for (;; p++) {
 			int v;
-			if (*p == '.' && !seen_point) {
+			if (*p == dp && !seen_point) {
 				seen_point = 1;
 				continue;
 			}
@@ -662,7 +664,7 @@ hidden long double __strtold_internal(const char *restrict s0, char **restrict e
 	int ndig = 0, sticky = 0, seen_point = 0, any = 0;
 	long e10 = 0;
 	for (;; p++) {
-		if (*p == '.' && !seen_point) {
+		if (*p == dp && !seen_point) {
 			seen_point = 1;
 			continue;
 		}
@@ -695,24 +697,45 @@ hidden long double __strtold_internal(const char *restrict s0, char **restrict e
 	return decimal_to_fp(first, ndig, e10, sticky, prec, neg);
 }
 
+static char radix(locale_t l)
+{
+	return __locale_arg(l)->numeric->decimal_point[0];
+}
+
+hidden long double __strtold_internal(const char *restrict s, char **restrict end, int prec)
+{
+	return __strtold_dp(s, end, prec, radix(0));
+}
+
+float strtof_l(const char *restrict s, char **restrict end, locale_t l)
+{
+	return (float)__strtold_dp(s, end, 0, radix(l));
+}
+
+double strtod_l(const char *restrict s, char **restrict end, locale_t l)
+{
+	return (double)__strtold_dp(s, end, 1, radix(l));
+}
+
+long double strtold_l(const char *restrict s, char **restrict end, locale_t l)
+{
+	return __strtold_dp(s, end, 2, radix(l));
+}
+
 float strtof(const char *restrict s, char **restrict end)
 {
-	return (float)__strtold_internal(s, end, 0);
+	return strtof_l(s, end, 0);
 }
 
 double strtod(const char *restrict s, char **restrict end)
 {
-	return (double)__strtold_internal(s, end, 1);
+	return strtod_l(s, end, 0);
 }
 
 long double strtold(const char *restrict s, char **restrict end)
 {
-	return __strtold_internal(s, end, 2);
+	return strtold_l(s, end, 0);
 }
-
-float strtof_l(const char *restrict s, char **restrict end, locale_t l) { return strtof(s, end); }
-double strtod_l(const char *restrict s, char **restrict end, locale_t l) { return strtod(s, end); }
-long double strtold_l(const char *restrict s, char **restrict end, locale_t l) { return strtold(s, end); }
 
 double atof(const char *s)
 {

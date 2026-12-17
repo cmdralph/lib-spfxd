@@ -6,7 +6,7 @@
  *   uc_mcontext.gregs  at 40, 8 bytes per register in kernel order
  *   uc_mcontext.fpregs at 40 + 23*8 = 224
  *   uc_sigmask         at 296
- *   __fpregs_mem       at 424 (holds fnstenv + mxcsr image)
+ *   __fpregs_mem       at 424 (fnstenv image, MXCSR at +24 = _fpstate.mxcsr)
  * gregs indices: R8 0, R9 1, R10 2, R11 3, R12 4, R13 5, R14 6, R15 7,
  *   RDI 8, RSI 9, RBP 10, RBX 11, RDX 12, RAX 13, RCX 14, RSP 15, RIP 16
  *
@@ -39,7 +39,8 @@ getcontext:
 	mov %rax, FPREGS(%rdi)
 	fnstenv (%rax)
 	fldenv (%rax)                 /* fnstenv masked x87 exceptions: undo */
-	stmxcsr 28(%rax)
+	stmxcsr 24(%rax)              /* fpregs->mxcsr (fxsave layout); fnstenv's
+	                                 data selector there is not needed */
 	/* rt_sigprocmask(SIG_BLOCK, NULL, &uc_sigmask, 8) */
 	lea SIGMASK(%rdi), %rdx
 	xor %esi, %esi
@@ -75,7 +76,7 @@ setcontext:
 	test %rax, %rax
 	jz 1f
 	fldenv (%rax)
-	ldmxcsr 28(%rax)
+	ldmxcsr 24(%rax)              /* fpregs->mxcsr, as in the kernel's image */
 1:	mov G(15)(%rdx), %rsp
 	mov G(16)(%rdx), %rax
 	push %rax                     /* resume address */

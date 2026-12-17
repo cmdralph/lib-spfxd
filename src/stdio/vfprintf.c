@@ -30,6 +30,7 @@
 #include <string.h>
 #include <wchar.h>
 #include "stdio_impl.h"
+#include "locale_impl.h"
 
 
 enum { L_NONE, L_HH, L_H, L_L, L_LL, L_J, L_Z, L_T, L_BIGL };
@@ -106,12 +107,15 @@ static void repeat(FILE *f, char c, long n)
  * Lay out one field: `pre` (sign or radix prefix), `zeros` precision zeros,
  * then `body`.  Width padding uses spaces on the left (default), spaces on
  * the right (FL_LEFT) or zeros between prefix and body (FL_ZERO).
+ * The body is bl bytes but counts as bw units of width (they differ only
+ * for grouped digits in the wide engine, whose multibyte separators are
+ * one character each).
  * Returns the field width written, or -1 if it exceeds INT_MAX.
  */
-static long emit_field(FILE *f, const struct spec *sp, const char *pre, size_t pl,
-	long zeros, const char *body, size_t bl)
+static long emit_field_w(FILE *f, const struct spec *sp, const char *pre, size_t pl,
+	long zeros, const char *body, size_t bl, size_t bw)
 {
-	long content = (long)pl + zeros + (long)bl;
+	long content = (long)pl + zeros + (long)bw;
 	if (likely(sp->width <= content && !zeros)) {
 		/* no padding at all: the common case */
 		if (content > INT_MAX) return -1;
@@ -129,6 +133,12 @@ static long emit_field(FILE *f, const struct spec *sp, const char *pre, size_t p
 	out(f, body, bl);
 	if (sp->fl & FL_LEFT) repeat(f, ' ', fill);
 	return width;
+}
+
+static always_inline long emit_field(FILE *f, const struct spec *sp, const char *pre, size_t pl,
+	long zeros, const char *body, size_t bl)
+{
+	return emit_field_w(f, sp, pre, pl, zeros, body, bl, bl);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -204,17 +214,40 @@ static long fmt_integer(FILE *f, struct spec *sp, uintmax_t v)
 		break;
 	}
 
-	size_t nd = (size_t)(end - digits);
+	size_t nd = (size_t)(end - digits), rawnd = nd, nw = nd;
+	/* ' flag: LC_NUMERIC thousands separators in decimal conversions
+	 * (POSIX: %d %i %u; precision and padding zeros are not grouped).
+	 * nw is the width of the grouped digits: bytes, or characters in the
+	 * wide engine. */
+	char gbuf[sizeof buf * 9];
+	if ((sp->fl & FL_GROUP) && (sp->conv == 'd' || sp->conv == 'i' || sp->conv == 'u')) {
+		const struct __spfxd_lc_numeric *num = __current_locale()->numeric;
+		size_t sl = strlen(num->thousands_sep);
+		if (sl && sl <= 8 && *num->grouping) {
+			size_t g = 0, sw = (size_t)__sep_width(num->thousands_sep, sp->fl);
+			for (size_t i = 0; i < nd; i++) {
+				if (i && __group_boundary(num->grouping, (long)(nd - i))) {
+					memcpy(gbuf + g, num->thousands_sep, sl);
+					g += sl;
+					nw += sw;
+				}
+				gbuf[g++] = digits[i];
+			}
+			digits = gbuf;
+			nd = g;
+			end = gbuf + g;
+		}
+	}
 	long zeros = 0;
 	if (sp->prec >= 0) {
 		sp->fl &= ~FL_ZERO;
-		if (v == 0 && sp->prec == 0) nd = 0, digits = end;
-		if ((long)nd < sp->prec) zeros = sp->prec - (long)nd;
+		if (v == 0 && sp->prec == 0) nd = nw = 0, digits = end;
+		if ((long)rawnd < sp->prec) zeros = sp->prec - (long)rawnd;
 	}
 	/* "#o" guarantees a leading zero */
 	if (sp->conv == 'o' && (sp->fl & FL_ALT) && zeros == 0 && (nd == 0 || digits[0] != '0'))
 		zeros = 1;
-	return emit_field(f, sp, pre, pl, zeros, digits, nd);
+	return emit_field_w(f, sp, pre, pl, zeros, digits, nd, nw);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -230,34 +263,102 @@ static long fmt_string(FILE *f, struct spec *sp, const char *s)
 	return emit_field(f, sp, "", 0, 0, s, n);
 }
 
-/* %ls: the precision bounds the number of bytes written and never splits a
- * multibyte character.  Returns -2 on an unencodable wide character. */
-static long fmt_wstring(FILE *f, struct spec *sp, const wchar_t *ws)
+/* Pad `body` (bytes long, chars characters) with spaces to the field
+ * width, which the wide engine counts in characters. */
+static long emit_chars(FILE *f, const struct spec *sp, const char *body, size_t bytes, size_t chars)
+{
+	if (chars > INT_MAX) return -1;
+	long width = sp->width > (long)chars ? sp->width : (long)chars;
+	if (!(sp->fl & FL_LEFT)) repeat(f, ' ', width - (long)chars);
+	out(f, body, bytes);
+	if (sp->fl & FL_LEFT) repeat(f, ' ', width - (long)chars);
+	return width;
+}
+
+/* %s in the wide engine (fwprintf): the precision is a number of
+ * characters, so the multibyte string is walked character by character
+ * and never read past the last one written.  -2 on an invalid sequence. */
+static long fmt_mbstring(FILE *f, struct spec *sp, const char *s)
+{
+	mbstate_t st;
+	size_t bytes = 0, chars = 0;
+	wchar_t wc;
+
+	if (!s) s = (sp->prec >= 0 && sp->prec < 6) ? "" : "(null)";
+	memset(&st, 0, sizeof st);
+	for (; sp->prec < 0 || chars < (size_t)sp->prec; chars++) {
+		size_t k = mbrtowc(&wc, s + bytes, MB_LEN_MAX, &st);
+		if (k == (size_t)-1 || k == (size_t)-2) return -2;
+		if (!k) break;
+		bytes += k;
+	}
+	return emit_chars(f, sp, s, bytes, chars);
+}
+
+/* %ls.  The byte engine's precision bounds the number of bytes written
+ * and never splits a multibyte character; the wide engine's counts wide
+ * characters, and so does its field width.  No element past the last one
+ * written is read: with a precision the array need not be terminated
+ * (C11 7.21.6.1p8).  Returns -2 on an unencodable wide character. */
+static long fmt_wstring(FILE *f, struct spec *sp, const wchar_t *ws, int wide)
 {
 	char mb[MB_LEN_MAX];
 	mbstate_t st;
-	size_t total = 0, lim = sp->prec >= 0 ? (size_t)sp->prec : (size_t)INT_MAX + 1;
+	size_t total = 0, chars = 0, lim = sp->prec >= 0 ? (size_t)sp->prec : (size_t)INT_MAX + 1;
 	const wchar_t *s;
 
-	if (!ws) return fmt_string(f, sp, 0);
+	if (!ws) return wide ? fmt_mbstring(f, sp, 0) : fmt_string(f, sp, 0);
 	memset(&st, 0, sizeof st);
-	for (s = ws; *s; s++) {
+	for (s = ws; (wide ? chars : total) < lim && *s; s++, chars++) {
 		size_t k = wcrtomb(mb, *s, &st);
 		if (k == (size_t)-1) return -2;
-		if (total + k > lim) break;
+		if (!wide && total + k > lim) break;
 		total += k;
 	}
-	if (total > INT_MAX) return -1;
-	long width = sp->width > (long)total ? sp->width : (long)total;
-	if (!(sp->fl & FL_LEFT)) repeat(f, ' ', width - (long)total);
+	if (total > INT_MAX || chars > INT_MAX) return -1;
+	long n = wide ? (long)chars : (long)total;
+	long width = sp->width > n ? sp->width : n;
+	if (!(sp->fl & FL_LEFT)) repeat(f, ' ', width - n);
 	memset(&st, 0, sizeof st);
-	for (s = ws, lim = 0; lim < total; s++) {
+	for (s = ws; chars; s++, chars--) {
 		size_t k = wcrtomb(mb, *s, &st);
 		out(f, mb, k);
-		lim += k;
 	}
-	if (sp->fl & FL_LEFT) repeat(f, ' ', width - (long)total);
+	if (sp->fl & FL_LEFT) repeat(f, ' ', width - n);
 	return width;
+}
+
+/* %lc (and %c in the wide engine).  The byte engine treats it as %ls of a
+ * one-element string; the wide engine writes the character itself, even a
+ * null wide character (C11 7.29.2.1p8). */
+static long fmt_wchar(FILE *f, struct spec *sp, wchar_t c, int wide)
+{
+	wchar_t wc[2] = { c, 0 };
+	sp->prec = -1;
+	if (!wide) return fmt_wstring(f, sp, wc, 0);
+	char mb[MB_LEN_MAX];
+	mbstate_t st;
+	memset(&st, 0, sizeof st);
+	size_t k = wcrtomb(mb, c, &st);
+	if (k == (size_t)-1) return -2;
+	return emit_chars(f, sp, mb, k, 1);
+}
+
+/* Number of characters in the n bytes at s (a format converted from wide
+ * characters, so it is valid). */
+static long mb_count(const char *s, size_t n)
+{
+	mbstate_t st;
+	long c = 0;
+	memset(&st, 0, sizeof st);
+	while (n) {
+		size_t k = mbrtowc(0, s, n, &st);
+		if (k == 0 || k > n) k = 1;
+		s += k;
+		n -= k;
+		c++;
+	}
+	return c;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -471,20 +572,24 @@ static int collect_positional(const char *s, int *types, int *err)
 /* driver                                                                  */
 /* ---------------------------------------------------------------------- */
 
-static int format(FILE *f, const char *s, va_list *ap, const union arg *pos_args)
+/* `wide` selects the wide engine used by the fwprintf family: the format
+ * and the output are still multibyte, but counts (the result, %n), field
+ * widths and string precisions are in wide characters, and %c converts
+ * its argument with btowc (C11 7.29.2.1). */
+static int format(FILE *f, const char *s, va_list *ap, const union arg *pos_args, int wide)
 {
 	long cnt = 0, w;
 	int err = 0, saved_errno = errno;
 	struct spec sp;
 	union arg arg;
-	wchar_t wc[2];
 
 	while (*s) {
 		if (*s != '%') {
 			const char *e = strchrnul(s, '%');
-			if (e - s > INT_MAX - cnt) goto overflow;
+			long n = wide ? mb_count(s, (size_t)(e - s)) : e - s;
+			if (n > INT_MAX - cnt) goto overflow;
 			out(f, s, (size_t)(e - s));
-			cnt += e - s;
+			cnt += n;
 			s = e;
 			continue;
 		}
@@ -517,6 +622,7 @@ static int format(FILE *f, const char *s, va_list *ap, const union arg *pos_args
 		}
 		if (sp.fl & FL_LEFT) sp.fl &= ~FL_ZERO;
 		if (sp.fl & FL_PLUS) sp.fl &= ~FL_SPACE;
+		if (wide) sp.fl |= FL_WIDE;
 
 		switch (sp.conv) {
 		case 'd': case 'i': case 'u': case 'o': case 'x': case 'X': case 'b': case 'B':
@@ -533,7 +639,10 @@ static int format(FILE *f, const char *s, va_list *ap, const union arg *pos_args
 			break;
 		case 'c':
 			if (sp.len == L_L) goto wide_char;
-			{
+			if (wide) {
+				wint_t c = btowc((int)(unsigned char)arg.i);
+				w = c == WEOF ? -2 : fmt_wchar(f, &sp, (wchar_t)c, 1);
+			} else {
 				char c = (char)arg.i;
 				sp.fl &= ~FL_ZERO;
 				w = emit_field(f, &sp, "", 0, 0, &c, 1);
@@ -541,19 +650,17 @@ static int format(FILE *f, const char *s, va_list *ap, const union arg *pos_args
 			break;
 		case 'C':
 		wide_char:
-			wc[0] = (wchar_t)arg.i;
-			wc[1] = 0;
-			sp.prec = -1;
-			w = fmt_wstring(f, &sp, wc);
+			w = fmt_wchar(f, &sp, (wchar_t)arg.i, wide);
 			break;
 		case 's':
-			w = sp.len == L_L ? fmt_wstring(f, &sp, arg.p) : fmt_string(f, &sp, arg.p);
+			if (sp.len == L_L) w = fmt_wstring(f, &sp, arg.p, wide);
+			else w = wide ? fmt_mbstring(f, &sp, arg.p) : fmt_string(f, &sp, arg.p);
 			break;
 		case 'S':
-			w = fmt_wstring(f, &sp, arg.p);
+			w = fmt_wstring(f, &sp, arg.p, wide);
 			break;
 		case 'm':
-			w = fmt_string(f, &sp, strerror(saved_errno));
+			w = wide ? fmt_mbstring(f, &sp, strerror(saved_errno)) : fmt_string(f, &sp, strerror(saved_errno));
 			break;
 		case 'n':
 			store_count(arg.p, sp.len, cnt);
@@ -581,7 +688,7 @@ fail:
 	return -1;
 }
 
-hidden int __vfprintf_core(FILE *restrict f, const char *restrict fmt, va_list ap)
+hidden int __vfprintf_engine(FILE *restrict f, const char *restrict fmt, va_list ap, int wide)
 {
 	va_list ap2;
 	union arg pos_args[NL_MAX + 1];
@@ -613,11 +720,16 @@ hidden int __vfprintf_core(FILE *restrict f, const char *restrict fmt, va_list a
 	if (!f->mode) f->mode = -1;
 	unsigned olderr = f->flags & F_ERR;
 	f->flags &= ~F_ERR;
-	r = format(f, fmt, &ap2, pos_args);
+	r = format(f, fmt, &ap2, pos_args, wide);
 	if (f->flags & F_ERR) r = -1;
 	f->flags |= olderr;
 	va_end(ap2);
 	return r;
+}
+
+hidden int __vfprintf_core(FILE *restrict f, const char *restrict fmt, va_list ap)
+{
+	return __vfprintf_engine(f, fmt, ap, 0);
 }
 
 int vfprintf(FILE *restrict f, const char *restrict fmt, va_list ap)

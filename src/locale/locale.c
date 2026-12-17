@@ -7,15 +7,39 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "coll.h"
 #include "locale_impl.h"
 #include "pthread_impl.h"
 
-hidden const struct __spfxd_locale __c_locale = {
-	0, { "C", "C", "C", "C", "C", "C" }
+/* ----------------------------------------------------- the C locale */
+
+hidden const struct __spfxd_lc_numeric __c_numeric = { ".", "", "" };
+
+hidden const struct __spfxd_lc_time __c_time = {
+	{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" },
+	{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" },
+	{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" },
+	{ "January", "February", "March", "April", "May", "June", "July", "August",
+	  "September", "October", "November", "December" },
+	{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" },
+	{ "January", "February", "March", "April", "May", "June", "July", "August",
+	  "September", "October", "November", "December" },
+	{ "AM", "PM" },
+	"%a %b %e %H:%M:%S %Y", "%m/%d/%y", "%H:%M:%S", "%I:%M:%S %p",
 };
-hidden struct __spfxd_locale __global_locale = {
-	0, { "C", "C", "C", "C", "C", "C" }
+
+hidden const struct __spfxd_lc_monetary __c_monetary = {
+	"", "", "", "", "", "", "", "-",
+	CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX,
 };
+
+hidden const struct __spfxd_lc_messages __c_messages = { "^[yY]", "^[nN]", "yes", "no" };
+
+#define C_LOCALE_INIT { 0, 0, 0, 0, &__c_numeric, &__c_time, &__c_monetary, &__c_messages, \
+	{ "C", "C", "C", "C", "C", "C" } }
+
+hidden const struct __spfxd_locale __c_locale = C_LOCALE_INIT;
+hidden struct __spfxd_locale __global_locale = C_LOCALE_INIT;
 
 static volatile int locale_lock;
 
@@ -34,21 +58,35 @@ size_t __spfxd_mb_cur_max(void)
 	return __locale_utf8() ? 4 : 1;
 }
 
-/* Is name a locale we can provide?  *utf8 reports its LC_CTYPE encoding. */
-static int valid_name(const char *name, int *utf8)
+/* -------------------------------------------------------- name lookup */
+
+static int utf8_codeset(const char *cs, size_t len)
+{
+	return (len == 5 && !strncasecmp(cs, "utf-8", 5)) || (len == 4 && !strncasecmp(cs, "utf8", 4));
+}
+
+/* Is name a locale we provide?  *data gets its entry (0 for C/POSIX) and
+ * *utf8 its LC_CTYPE encoding. */
+static int valid_name(const char *name, const struct __spfxd_locale_data **data, int *utf8)
 {
 	size_t l = strlen(name);
+	*data = 0;
 	if (!l || l >= LOCALE_NAME_MAX || strchr(name, '/')) return 0;
 	if (!strcmp(name, "C") || !strcmp(name, "POSIX")) {
 		*utf8 = 0;
 		return 1;
 	}
+	if (strchr(name, '@')) return 0;                    /* no modifiers */
 	const char *dot = strchr(name, '.');
-	if (dot) {
-		const char *cs = dot + 1;
-		size_t cl = strcspn(cs, "@");
-		if ((cl == 5 && !strncasecmp(cs, "utf-8", 5)) || (cl == 4 && !strncasecmp(cs, "utf8", 4))) {
-			*utf8 = 1;
+	size_t base = dot ? (size_t)(dot - name) : l;
+	if (dot && !utf8_codeset(dot + 1, l - base - 1)) return 0;
+	*utf8 = 1;
+	if ((base == 1 && name[0] == 'C') || (base == 5 && !strncmp(name, "POSIX", 5)))
+		return dot != 0;                                 /* C.UTF-8 */
+	for (unsigned i = 0; i < __locale_db_count; i++) {
+		const char *n = __locale_db[i].name;
+		if (strlen(n) == base && !strncmp(n, name, base)) {
+			*data = &__locale_db[i];
 			return 1;
 		}
 	}
@@ -67,10 +105,32 @@ static const char *env_name(int cat)
 /* Apply one category; returns 0 on success. */
 static int set_cat(struct __spfxd_locale *loc, int cat, const char *name)
 {
+	const struct __spfxd_locale_data *d;
 	int utf8;
 	if (!*name) name = env_name(cat);
-	if (!valid_name(name, &utf8)) return -1;
-	if (cat == LC_CTYPE) loc->utf8 = utf8;
+	if (!valid_name(name, &d, &utf8)) return -1;
+	switch (cat) {
+	case LC_CTYPE:
+		loc->utf8 = utf8;
+		loc->turkic = d && !strcmp(d->lang, "tr");
+		break;
+	case LC_NUMERIC:
+		loc->numeric = d ? d->numeric : &__c_numeric;
+		break;
+	case LC_TIME:
+		loc->time = d ? d->time : &__c_time;
+		break;
+	case LC_COLLATE:
+		loc->collate = d != 0;
+		loc->coll = d ? __coll_find(strcmp(d->lang, "nb") ? d->lang : "no") : 0;
+		break;
+	case LC_MONETARY:
+		loc->monetary = d ? d->monetary : &__c_monetary;
+		break;
+	case LC_MESSAGES:
+		loc->messages = d ? d->messages : &__c_messages;
+		break;
+	}
 	strcpy(loc->names[cat], name);
 	return 0;
 }
@@ -144,41 +204,39 @@ char *setlocale(int cat, const char *name)
 	return r;
 }
 
+/* The struct lconv of the calling thread's locale (POSIX lets a later call
+ * overwrite it). */
 struct lconv *localeconv(void)
 {
-	static struct lconv c = {
-		.decimal_point = (char *)".",
-		.thousands_sep = (char *)"",
-		.grouping = (char *)"",
-		.int_curr_symbol = (char *)"",
-		.currency_symbol = (char *)"",
-		.mon_decimal_point = (char *)"",
-		.mon_thousands_sep = (char *)"",
-		.mon_grouping = (char *)"",
-		.positive_sign = (char *)"",
-		.negative_sign = (char *)"",
-		.int_frac_digits = CHAR_MAX,
-		.frac_digits = CHAR_MAX,
-		.p_cs_precedes = CHAR_MAX,
-		.p_sep_by_space = CHAR_MAX,
-		.n_cs_precedes = CHAR_MAX,
-		.n_sep_by_space = CHAR_MAX,
-		.p_sign_posn = CHAR_MAX,
-		.n_sign_posn = CHAR_MAX,
-		.int_p_cs_precedes = CHAR_MAX,
-		.int_p_sep_by_space = CHAR_MAX,
-		.int_n_cs_precedes = CHAR_MAX,
-		.int_n_sep_by_space = CHAR_MAX,
-		.int_p_sign_posn = CHAR_MAX,
-		.int_n_sign_posn = CHAR_MAX,
-	};
+	static struct lconv c;
+	const struct __spfxd_locale *l = __current_locale();
+	const struct __spfxd_lc_numeric *n = l->numeric;
+	const struct __spfxd_lc_monetary *m = l->monetary;
+	c.decimal_point = (char *)n->decimal_point;
+	c.thousands_sep = (char *)n->thousands_sep;
+	c.grouping = (char *)n->grouping;
+	c.int_curr_symbol = (char *)m->int_curr_symbol;
+	c.currency_symbol = (char *)m->currency_symbol;
+	c.mon_decimal_point = (char *)m->mon_decimal_point;
+	c.mon_thousands_sep = (char *)m->mon_thousands_sep;
+	c.mon_grouping = (char *)m->mon_grouping;
+	c.positive_sign = (char *)m->positive_sign;
+	c.negative_sign = (char *)m->negative_sign;
+	c.int_frac_digits = m->int_frac_digits;
+	c.frac_digits = m->frac_digits;
+	c.p_cs_precedes = c.int_p_cs_precedes = m->p_cs_precedes;
+	c.p_sep_by_space = c.int_p_sep_by_space = m->p_sep_by_space;
+	c.n_cs_precedes = c.int_n_cs_precedes = m->n_cs_precedes;
+	c.n_sep_by_space = c.int_n_sep_by_space = m->n_sep_by_space;
+	c.p_sign_posn = c.int_p_sign_posn = m->p_sign_posn;
+	c.n_sign_posn = c.int_n_sign_posn = m->n_sign_posn;
 	return &c;
 }
 
 locale_t newlocale(int mask, const char *name, locale_t base)
 {
 	struct __spfxd_locale tmp;
-	if ((unsigned)mask & ~(unsigned)LC_ALL_MASK) {
+	if ((unsigned)mask & ~(unsigned)LC_ALL_MASK || !name) {
 		errno = EINVAL;
 		return 0;
 	}
@@ -224,31 +282,29 @@ locale_t uselocale(locale_t new)
 
 char *nl_langinfo_l(nl_item item, locale_t loc)
 {
-	static const char *const days[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-	static const char *const ldays[] = { "Sunday", "Monday", "Tuesday", "Wednesday",
-		"Thursday", "Friday", "Saturday" };
-	static const char *const mons[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-		"Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
-	static const char *const lmons[] = { "January", "February", "March", "April", "May",
-		"June", "July", "August", "September", "October", "November", "December" };
-	const struct __spfxd_locale *l = loc && loc != LC_GLOBAL_LOCALE ? loc : __current_locale();
-	if (item >= ABDAY_1 && item <= ABDAY_7) return (char *)days[item - ABDAY_1];
-	if (item >= DAY_1 && item <= DAY_7) return (char *)ldays[item - DAY_1];
-	if (item >= ABMON_1 && item <= ABMON_12) return (char *)mons[item - ABMON_1];
-	if (item >= MON_1 && item <= MON_12) return (char *)lmons[item - MON_1];
+	const struct __spfxd_locale *l = __locale_arg(loc);
+	const struct __spfxd_lc_time *t = l->time;
+	if (item >= ABDAY_1 && item <= ABDAY_7) return (char *)t->abday[item - ABDAY_1];
+	if (item >= DAY_1 && item <= DAY_7) return (char *)t->day[item - DAY_1];
+	if (item >= ABMON_1 && item <= ABMON_12) return (char *)t->abmon[item - ABMON_1];
+	if (item >= MON_1 && item <= MON_12) return (char *)t->mon[item - MON_1];
+	if (item >= ABALTMON_1 && item <= ABALTMON_12) return (char *)t->abaltmon[item - ABALTMON_1];
+	if (item >= ALTMON_1 && item <= ALTMON_12) return (char *)t->altmon[item - ALTMON_1];
 	switch (item) {
 	case CODESET: return (char *)(l->utf8 ? "UTF-8" : "ANSI_X3.4-1968");
-	case D_T_FMT: return (char *)"%a %b %e %H:%M:%S %Y";
-	case D_FMT: return (char *)"%m/%d/%y";
-	case T_FMT: return (char *)"%H:%M:%S";
-	case T_FMT_AMPM: return (char *)"%I:%M:%S %p";
-	case AM_STR: return (char *)"AM";
-	case PM_STR: return (char *)"PM";
-	case RADIXCHAR: return (char *)".";
-	case THOUSEP: return (char *)"";
-	case YESEXPR: return (char *)"^[yY]";
-	case NOEXPR: return (char *)"^[nN]";
-	case CRNCYSTR: return (char *)"-";
+	case D_T_FMT: return (char *)t->d_t_fmt;
+	case D_FMT: return (char *)t->d_fmt;
+	case T_FMT: return (char *)t->t_fmt;
+	case T_FMT_AMPM: return (char *)t->t_fmt_ampm;
+	case AM_STR: return (char *)t->am_pm[0];
+	case PM_STR: return (char *)t->am_pm[1];
+	case RADIXCHAR: return (char *)l->numeric->decimal_point;
+	case THOUSEP: return (char *)l->numeric->thousands_sep;
+	case YESEXPR: return (char *)l->messages->yesexpr;
+	case NOEXPR: return (char *)l->messages->noexpr;
+	case YESSTR: return (char *)l->messages->yesstr;
+	case NOSTR: return (char *)l->messages->nostr;
+	case CRNCYSTR: return (char *)l->monetary->crncystr;
 	}
 	return (char *)"";
 }

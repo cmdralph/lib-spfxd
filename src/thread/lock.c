@@ -28,6 +28,11 @@ hidden int __timedwait(volatile int *addr, int val, clockid_t clk,
 
 	if (at) {
 		if ((unsigned long)at->tv_nsec >= 1000000000UL) return EINVAL;
+		/* Before the Epoch: a valid time, and already past on both
+		 * clocks (neither reads negative).  The kernel would reject the
+		 * timespec with EINVAL rather than time out. */
+		if (at->tv_sec < 0 && (clk == CLOCK_REALTIME || clk == CLOCK_MONOTONIC))
+			return ETIMEDOUT;
 		if (clk == CLOCK_REALTIME) {
 			op |= FUTEX_CLOCK_REALTIME;
 			ts = (struct timespec *)at;
@@ -57,6 +62,8 @@ hidden int __timedwait(volatile int *addr, int val, clockid_t clk,
 		op &= ~FUTEX_PRIVATE;
 		r = -__syscall(SYS_futex, addr, op, val, ts, 0, FUTEX_BITSET_ANY);
 	}
-	if (r != EINTR && r != ETIMEDOUT && r != ECANCELED) r = 0;
+	/* EAGAIN (the word had changed) and a wake-up both mean "look
+	 * again"; EINVAL must reach the caller, or its retry loop spins. */
+	if (r != EINTR && r != ETIMEDOUT && r != ECANCELED && r != EINVAL) r = 0;
 	return (int)r;
 }

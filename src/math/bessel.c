@@ -23,8 +23,9 @@
 
 #define SERIES_MAX 20.0
 
-/* sum_{k>=0} (-q)^k / (k! (k+nu)!) for nu = 0, 1 with q = x^2/4 (dd).
- * If h is non-null also sums the harmonic-weighted series needed by Y:
+/* nu! sum_{k>=0} (-q)^k / (k! (k+nu)!) with q = x^2/4 (dd); any nu >= 0.
+ * If h is non-null (nu = 0, 1 only) also sums the harmonic-weighted
+ * series needed by Y:
  *   nu = 0: sum_{k>=1} (-1)^k H_k q^k / (k!)^2
  *   nu = 1: sum_{k>=0} (-1)^k (H_k + H_{k+1}) q^k / (k! (k+1)!)       */
 static dd_t series(dd_t q, int nu, dd_t *h)
@@ -36,7 +37,7 @@ static dd_t series(dd_t q, int nu, dd_t *h)
 	if (h && nu) hsum = dd_from(1.0);        /* k = 0: H_0 + H_1 = 1 */
 	double tmax = 1.0;
 	for (int k = 1; k < 200; k++) {
-		term = dd_div(dd_mul(term, q), dd_from(-(double)k * (k + nu)));
+		term = dd_div(dd_mul(term, q), dd_from(-(double)k * ((double)k + nu)));
 		sum = dd_add(sum, term);
 		if (h) {
 			hk = dd_add(hk, dd_div(dd_from(1.0), dd_from((double)k)));
@@ -191,6 +192,17 @@ double y1(double x)
 	return r.hi + r.lo;
 }
 
+/* Kapteyn's bound: for 0 < z = x/n <= 1 and s = sqrt(1 - z^2),
+ * |J_n(n z)| <= (z e^s / (1 + s))^n.  When it lies below 2^-1075 (with a
+ * margin far above the rounding error of the logarithm) J_n(x) rounds to
+ * zero, which also spares the recurrences up to 2^31 steps for huge n. */
+static int jn_underflows(int n, double x)
+{
+	double z = x / n, s = sqrt((1.0 - z) * (1.0 + z));
+	if (z == 0) return 1;     /* and log(0) would raise divide-by-zero */
+	return n * (log(z) + s - log1p(s)) < -746.0;
+}
+
 double jn(int n, double x)
 {
 	if (__builtin_isnan(x)) return x + x;
@@ -209,6 +221,7 @@ double jn(int n, double x)
 	if (n == 0) r = j0(x);
 	else if (n == 1) r = j1(x);
 	else if (x == 0 || __builtin_isinf(x)) r = 0.0;
+	else if (x <= n && jn_underflows(n, x)) return __math_uflow(sign);
 	else if (x > SERIES_MAX && x > 0.5 * n * (double)n + 25.0) r = asym(x, n, 0);
 	else if ((double)n < x) {
 		/* forward recurrence J_{k+1} = (2k/x) J_k - J_{k-1}, stable for k < x */
@@ -219,27 +232,39 @@ double jn(int n, double x)
 			b = c;
 		}
 		r = b.hi + b.lo;
-	} else if (x * x < 1e-8 * (n + 1)) {
-		/* leading series term (x/2)^n / n!, computed without overflow */
-		double t = 1.0;
-		for (int k = 1; k <= n && t != 0; k++) t *= (0.5 * x) / k;
-		r = t;
+	} else if (x * x < 1e-8 * (n + 1.0)) {
+		/* ascending series (x/2)^n/n! * sum (-q)^k n!/(k! (n+k)!): the
+		 * terms fall by q/(n+1) < 2^-26 each, so a few suffice.  The
+		 * prefactor decreases at every step (x/2 < k), so it can only
+		 * underflow at the very end, where the result does too. */
+		dd_t t = dd_from(1.0);
+		double hx = 0.5 * x;
+		for (int k = 1; k <= n && t.hi != 0; k++)
+			t = dd_div(dd_mul_d(t, hx), dd_from((double)k));
+		if (t.hi != 0) t = dd_mul(t, series(two_prod(hx, hx), n, 0));
+		r = t.hi + t.lo;
 	} else {
-		/* Miller: backward from N with J_{N+1} = 0, J_N = tiny, in dd */
+		/* Miller: backward from N with J_{N+1} = 0, J_N = tiny, in dd.
+		 * The working values are rescaled by 2^-1000 whenever they grow
+		 * past 2^500; the recorded J_n is not (it may already be far
+		 * below 1 and would flush to zero), the rescalings done after it
+		 * was recorded are counted in sc and applied to the final ratio. */
 		double big = n > x ? (double)n : x;
-		int N = (int)(big + 30.0 + 2.0 * sqrt(40.0 * big));
+		/* N exceeds INT_MAX for n near INT_MAX: count in long long */
+		long long N = (long long)(big + 30.0 + 2.0 * sqrt(40.0 * big));
 		dd_t jp = dd_from(0.0), jc = dd_from(0x1p-500), jn_val = dd_from(0.0);
 		dd_t j0v = jn_val, j1v = jn_val;
 		dd_t ix = dd_div(dd_from(2.0), dd_from(x));
-		for (int k = N; k > 0; k--) {
+		int sc = 0;
+		for (long long k = N; k > 0; k--) {
 			dd_t jm = dd_add(dd_mul(dd_mul_d(ix, (double)k), jc), dd_neg(jp));
 			jp = jc;
 			jc = jm;
 			if (fabs(jc.hi) > 0x1p500) {
 				jc = (dd_t){ jc.hi * 0x1p-1000, jc.lo * 0x1p-1000 };
 				jp = (dd_t){ jp.hi * 0x1p-1000, jp.lo * 0x1p-1000 };
-				jn_val = (dd_t){ jn_val.hi * 0x1p-1000, jn_val.lo * 0x1p-1000 };
 				j1v = (dd_t){ j1v.hi * 0x1p-1000, j1v.lo * 0x1p-1000 };
+				if (k - 1 < n) sc++;
 			}
 			if (k - 1 == n) jn_val = jc;
 			if (k - 1 == 1) j1v = jc;
@@ -249,6 +274,7 @@ double jn(int n, double x)
 		dd_t res = fabs(t0.hi) > fabs(t1.hi) ? dd_mul(jn_val, dd_div(t0, j0v))
 		                                     : dd_mul(jn_val, dd_div(t1, j1v));
 		r = res.hi + res.lo;
+		for (; sc > 0 && r != 0; sc--) r *= 0x1p-1000;
 	}
 	if (sign) r = -r;
 	if (r != 0 && fabs(r) < 0x1p-1022) errno = ERANGE;
@@ -271,26 +297,42 @@ double yn(int n, double x)
 	if (n == 0) r = y0(x);
 	else if (n == 1) r = y1(x);
 	else if (x > SERIES_MAX && x > 0.5 * n * (double)n + 25.0) r = asym(x, n, 1);
-	else if (x < 0x1p-54) {
-		r = -__builtin_inf();
-		errno = ERANGE;
+	else if (x <= 0x1p-512) {
+		/* |Y_n(x)| >= |Y_2(x)| ~ 4/(pi x^2) > DBL_MAX for every n >= 2 */
+		r = __math_oflow(1);
 	} else {
-		dd_t a = ycore(0, x), b = ycore(1, x);
+		dd_t a, b;
+		if (x < 0x1p-54) {
+			/* below 2^-54 the series are 1 to within 2^-100:
+			 * Y0 = (2/pi)(log(x/2) + gamma), Y1 = -2/(pi x) */
+			a = ylog(x);
+			b = dd_neg(dd_div(dd_c(__two_over_pi_dd), dd_from(x)));
+		} else {
+			a = ycore(0, x);
+			b = ycore(1, x);
+		}
 		dd_t ix = dd_div(dd_from(2.0), dd_from(x));
-		int k = 1;
-		for (; k < n && fabs(b.hi) < 0x1p900; k++) {
+		/* The dd step forms (2k/x) Y_k, which must stay well inside the
+		 * range for the error terms of the products to be finite: past
+		 * 2^900 the pair is scaled by 2^-600 (sc times), and the scaling
+		 * is undone exactly on the rounded result.  |Y_k| only grows
+		 * once it is that large, so a second scaling, or a first one at
+		 * 2^425 or more, means the result overflows. */
+		int sc = 0;
+		for (int k = 1; k < n; k++) {
+			if (fabs(b.hi) > 0x1p900 / (ix.hi * k)) {
+				if (sc == 2 || (sc == 1 && fabs(b.hi) >= 0x1p425))
+					return __math_oflow((b.hi < 0) != sign);
+				a = (dd_t){ a.hi * 0x1p-600, a.lo * 0x1p-600 };
+				b = (dd_t){ b.hi * 0x1p-600, b.lo * 0x1p-600 };
+				sc++;
+			}
 			dd_t c = dd_add(dd_mul(dd_mul_d(ix, (double)k), b), dd_neg(a));
 			a = b;
 			b = c;
 		}
-		/* huge values: dd splitting would overflow, finish in double */
-		double ad = a.hi + a.lo, bd = b.hi + b.lo;
-		for (; k < n && !__builtin_isinf(bd); k++) {
-			double c = (2.0 * k / x) * bd - ad;
-			ad = bd;
-			bd = c;
-		}
-		r = bd;
+		r = b.hi + b.lo;
+		for (; sc > 0; sc--) r *= 0x1p600;     /* exact unless it overflows */
 		if (__builtin_isinf(r)) errno = ERANGE;
 	}
 	return sign ? -r : r;

@@ -6,10 +6,10 @@
  * byte encoding), keeping the conversion state in the FILE.
  *
  * The wprintf/wscanf families convert the wide format to multibyte and run
- * the byte-oriented engines, then convert the result (for swprintf and
- * swscanf) between wide and multibyte form.  Consequently field widths and
- * precisions applied to non-ASCII text count bytes of its multibyte
- * encoding, not wide characters; for ASCII text the two agree.
+ * the printf/scanf engines in their wide mode, in which counts (results,
+ * %n), field widths and precisions are wide characters; swprintf decodes
+ * the engine's multibyte output straight into the caller's array, and
+ * swscanf scans the multibyte form of its input.
  */
 #include <errno.h>
 #include <limits.h>
@@ -115,17 +115,24 @@ wint_t ungetwc(wint_t c, FILE *f)
 wchar_t *fgetws(wchar_t *restrict s, int n, FILE *restrict f)
 {
 	wchar_t *p = s;
+	int k = n;
 	if (n <= 0) return 0;
 	FLOCK(f);
-	while (--n > 0) {
+	/* only an error during this call makes it fail, not one left over in
+	 * the stream's error indicator */
+	unsigned olderr = f->flags & F_ERR;
+	f->flags &= ~F_ERR;
+	while (--k > 0) {
 		wint_t c = getwc_unlocked_impl(f);
 		if (c == WEOF) break;
 		*p++ = (wchar_t)c;
 		if (c == '\n') break;
 	}
 	int err = (f->flags & F_ERR) != 0;
+	f->flags |= olderr;
 	FUNLOCK(f);
-	if (p == s || err) return 0;
+	/* n == 1 stores just the terminator, like fgets */
+	if ((p == s && n > 1) || err) return 0;
 	*p = 0;
 	return s;
 }
@@ -161,34 +168,63 @@ static char *narrow_fmt(const wchar_t *wf, char *small, size_t cap)
 	return buf;
 }
 
+/* swprintf: the engine's multibyte output is decoded into the caller's
+ * array as it is flushed; characters beyond n - 1 are counted only. */
+struct swbuf {
+	wchar_t *ws;
+	size_t n, len;
+	mbstate_t st;
+};
+
+static void sw_put(struct swbuf *b, const unsigned char *s, size_t l)
+{
+	for (; l; s++, l--) {
+		wchar_t wc;
+		size_t r = mbrtowc(&wc, (const char *)s, 1, &b->st);
+		if (r == (size_t)-2) continue;
+		/* the engine writes only valid sequences; a null byte is L'\0' */
+		if (r == (size_t)-1) {
+			memset(&b->st, 0, sizeof b->st);
+			continue;
+		}
+		if (b->len + 1 < b->n) b->ws[b->len] = wc;
+		b->len++;
+	}
+}
+
+static size_t sw_write(FILE *f, const unsigned char *s, size_t l)
+{
+	struct swbuf *b = f->cookie;
+	sw_put(b, f->wbase, (size_t)(f->wpos - f->wbase));
+	sw_put(b, s, l);
+	f->wpos = f->wbase = f->buf;
+	f->wend = f->buf + f->buf_size;
+	return l;
+}
+
 int vswprintf(wchar_t *restrict ws, size_t n, const wchar_t *restrict wf, va_list ap)
 {
-	char small[256], *fmt = narrow_fmt(wf, small, sizeof small), *out;
+	char small[256], *fmt = narrow_fmt(wf, small, sizeof small);
+	unsigned char buf[256];
+	struct swbuf b;
+	FILE f;
 	if (!fmt) return -1;
-	int l = vasprintf(&out, fmt, ap);
+	memset(&b, 0, sizeof b);
+	b.ws = ws;
+	b.n = n;
+	__string_file_init(&f, buf, sizeof buf);
+	f.flags |= F_NORD;
+	f.mode = 1;
+	f.cookie = &b;
+	f.write = sw_write;
+	f.wbase = f.wpos = buf;
+	f.wend = buf + sizeof buf;
+	int r = __vfprintf_engine(&f, fmt, ap, 1);
+	sw_write(&f, 0, 0);
 	if (fmt != small) free(fmt);
-	if (l < 0) return -1;
-	const char *src = out;
-	mbstate_t st;
-	memset(&st, 0, sizeof st);
-	size_t wl = mbsrtowcs(0, &src, 0, &st);
-	int r;
-	if (wl == (size_t)-1 || wl >= n) {
-		/* does not fit (or not encodable): fail as ISO C requires */
-		if (n) {
-			src = out;
-			memset(&st, 0, sizeof st);
-			size_t k = mbsrtowcs(ws, &src, n - 1, &st);
-			ws[k == (size_t)-1 ? 0 : k] = 0;
-		}
-		r = -1;
-	} else {
-		src = out;
-		memset(&st, 0, sizeof st);
-		mbsrtowcs(ws, &src, n, &st);
-		r = (int)wl;
-	}
-	free(out);
+	if (n) ws[b.len < n ? b.len : n - 1] = 0;
+	/* not fitting (n or more wide characters) is an error (C11 7.29.2.3) */
+	if (r < 0 || (size_t)r >= n) return -1;
 	return r;
 }
 
@@ -203,19 +239,14 @@ int swprintf(wchar_t *restrict ws, size_t n, const wchar_t *restrict wf, ...)
 
 int vfwprintf(FILE *restrict f, const wchar_t *restrict wf, va_list ap)
 {
-	char small[256], *fmt = narrow_fmt(wf, small, sizeof small), *out;
+	char small[256], *fmt = narrow_fmt(wf, small, sizeof small);
 	if (!fmt) return -1;
-	int l = vasprintf(&out, fmt, ap);
-	if (fmt != small) free(fmt);
-	if (l < 0) return -1;
-	size_t wl = mbstowcs(0, out, 0);
 	FLOCK(f);
 	if (!f->mode) f->mode = 1;
-	size_t w = __fwritex((unsigned char *)out, (size_t)l, f);
+	int r = __vfprintf_engine(f, fmt, ap, 1);
 	FUNLOCK(f);
-	free(out);
-	if (w != (size_t)l || wl == (size_t)-1 || wl > INT_MAX) return -1;
-	return (int)wl;
+	if (fmt != small) free(fmt);
+	return r;
 }
 
 int fwprintf(FILE *restrict f, const wchar_t *restrict wf, ...)
@@ -249,7 +280,7 @@ int vfwscanf(FILE *restrict f, const wchar_t *restrict wf, va_list ap)
 	if (!fmt) return EOF;
 	FLOCK(f);
 	if (!f->mode) f->mode = 1;
-	int r = __vfscanf_core(f, fmt, ap);
+	int r = __vfscanf_engine(f, fmt, ap, 1);
 	FUNLOCK(f);
 	if (fmt != small) free(fmt);
 	return r;
@@ -283,7 +314,7 @@ int vswscanf(const wchar_t *restrict ws, const wchar_t *restrict wf, va_list ap)
 	char small[256], *in = narrow_fmt(ws, small, sizeof small);
 	char fsmall[256], *fmt = narrow_fmt(wf, fsmall, sizeof fsmall);
 	int r = EOF;
-	if (in && fmt) r = vsscanf(in, fmt, ap);
+	if (in && fmt) r = __vsscanf_engine(in, fmt, ap, 1);
 	if (in && in != small) free(in);
 	if (fmt && fmt != fsmall) free(fmt);
 	return r;

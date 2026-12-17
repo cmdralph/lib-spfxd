@@ -23,23 +23,57 @@ int pthread_kill(pthread_t th, int sig)
 	return r;
 }
 
+/* The scheduling and affinity calls below take the thread by its kernel
+ * tid.  The kernel zeroes that tid when the thread terminates, and to the
+ * sched_* system calls tid 0 means the caller: a terminated thread that
+ * has not been joined must give ESRCH, not act on the calling thread.
+ * As in pthread_kill, the list lock keeps the tid from being reused while
+ * it is in use. */
+static int target_lock(struct pthread *t, sigset_t *set)
+{
+	__block_app_sigs(set);
+	__tl_lock();
+	int tid = t->tid;
+	if (!tid) {
+		__tl_unlock();
+		__restore_sigs(set);
+	}
+	return tid;
+}
+
+static void target_unlock(sigset_t *set)
+{
+	__tl_unlock();
+	__restore_sigs(set);
+}
+
 int pthread_getschedparam(pthread_t th, int *restrict policy, struct sched_param *restrict param)
 {
-	struct pthread *t = (struct pthread *)th;
-	long r = __syscall(SYS_sched_getparam, t->tid, param);
-	if (r) return (int)-r;
-	r = __syscall(SYS_sched_getscheduler, t->tid);
-	if (r < 0) return (int)-r;
-	*policy = (int)r;
-	return 0;
+	sigset_t set;
+	int tid = target_lock((struct pthread *)th, &set);
+	if (!tid) return ESRCH;
+	long r = __syscall(SYS_sched_getparam, tid, param);
+	if (!r) {
+		r = __syscall(SYS_sched_getscheduler, tid);
+		if (r >= 0) {
+			*policy = (int)r;
+			r = 0;
+		}
+	}
+	target_unlock(&set);
+	return (int)-r;
 }
 
 int pthread_setschedparam(pthread_t th, int policy, const struct sched_param *param)
 {
 	struct pthread *t = (struct pthread *)th;
-	int r = (int)-__syscall(SYS_sched_setscheduler, t->tid, policy, param);
+	sigset_t set;
+	int tid = target_lock(t, &set);
+	if (!tid) return ESRCH;
+	int r = (int)-__syscall(SYS_sched_setscheduler, tid, policy, param);
 	/* a thread holding priority-ceiling mutexes keeps its boost */
 	if (!r) __pthread_pp_rebase(t, policy, param->sched_priority);
+	target_unlock(&set);
 	return r;
 }
 
@@ -49,31 +83,47 @@ int pthread_setschedprio(pthread_t th, int prio)
 	memset(&p, 0, sizeof p);
 	p.sched_priority = prio;
 	struct pthread *t = (struct pthread *)th;
-	int r = (int)-__syscall(SYS_sched_setparam, t->tid, &p);
+	sigset_t set;
+	int tid = target_lock(t, &set);
+	if (!tid) return ESRCH;
+	int r = (int)-__syscall(SYS_sched_setparam, tid, &p);
 	if (!r) {
-		long policy = __syscall(SYS_sched_getscheduler, t->tid);
+		long policy = __syscall(SYS_sched_getscheduler, tid);
 		if (policy >= 0) __pthread_pp_rebase(t, (int)policy, prio);
 	}
+	target_unlock(&set);
 	return r;
 }
 
 int pthread_getcpuclockid(pthread_t th, clockid_t *clk)
 {
+	/* the clock names the tid, which is meaningless once it is gone */
+	int tid = ((struct pthread *)th)->tid;
+	if (!tid) return ESRCH;
 	/* Linux encoding of a per-thread CPU clock: (~tid << 3) | 6 */
-	*clk = (clockid_t)((~(unsigned)((struct pthread *)th)->tid << 3) | 6);
+	*clk = (clockid_t)((~(unsigned)tid << 3) | 6);
 	return 0;
 }
 
-int pthread_setaffinity_np(pthread_t th, size_t size, const cpu_set_t *set)
+int pthread_setaffinity_np(pthread_t th, size_t size, const cpu_set_t *cpus)
 {
-	return (int)-__syscall(SYS_sched_setaffinity, ((struct pthread *)th)->tid, size, set);
+	sigset_t set;
+	int tid = target_lock((struct pthread *)th, &set);
+	if (!tid) return ESRCH;
+	int r = (int)-__syscall(SYS_sched_setaffinity, tid, size, cpus);
+	target_unlock(&set);
+	return r;
 }
 
-int pthread_getaffinity_np(pthread_t th, size_t size, cpu_set_t *set)
+int pthread_getaffinity_np(pthread_t th, size_t size, cpu_set_t *cpus)
 {
-	long r = __syscall(SYS_sched_getaffinity, ((struct pthread *)th)->tid, size, set);
+	sigset_t set;
+	int tid = target_lock((struct pthread *)th, &set);
+	if (!tid) return ESRCH;
+	long r = __syscall(SYS_sched_getaffinity, tid, size, cpus);
+	target_unlock(&set);
 	if (r < 0) return (int)-r;
-	if ((size_t)r < size) memset((char *)set + r, 0, size - (size_t)r);
+	if ((size_t)r < size) memset((char *)cpus + r, 0, size - (size_t)r);
 	return 0;
 }
 

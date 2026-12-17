@@ -59,8 +59,24 @@ int mq_setattr(mqd_t d, const struct mq_attr *restrict n, struct mq_attr *restri
 	return (int)__sysret(SYS_mq_getsetattr, d, n, o);
 }
 
+/* An absolute deadline before the Epoch is valid and already past; the
+ * kernel would reject it with EINVAL instead of timing out.  The Epoch
+ * goes in the caller's writable buffer: qemu-user copies the timespec
+ * back after a successful call, and fails with EFAULT on read-only data. */
+static const struct timespec *past_deadline(const struct timespec *ts, struct timespec *buf)
+{
+	if (ts && ts->tv_sec < 0 && (unsigned long)ts->tv_nsec < 1000000000UL) {
+		buf->tv_sec = 0;
+		buf->tv_nsec = 0;
+		return buf;
+	}
+	return ts;
+}
+
 int mq_timedsend(mqd_t d, const char *msg, size_t len, unsigned prio, const struct timespec *ts)
 {
+	struct timespec epoch;
+	ts = past_deadline(ts, &epoch);
 	return (int)__sysret_cp(SYS_mq_timedsend, d, msg, len, prio, ts);
 }
 
@@ -72,6 +88,8 @@ int mq_send(mqd_t d, const char *msg, size_t len, unsigned prio)
 ssize_t mq_timedreceive(mqd_t d, char *restrict msg, size_t len, unsigned *restrict prio,
                         const struct timespec *restrict ts)
 {
+	struct timespec epoch;
+	ts = past_deadline(ts, &epoch);
 	return __sysret_cp(SYS_mq_timedreceive, d, msg, len, prio, ts);
 }
 

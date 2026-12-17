@@ -120,8 +120,9 @@ crt/                crt1, Scrt1, rcrt1, crti, crtn
 tests/              unit tests, host-oracle tests, dynamic-loading tests,
                     libm accuracy, exhaustive float and rounding-mode checks
 bench/              benchmarks (one source built for both libraries)
-tools/              table generators (mpmath), header check, audit,
-                    compiler wrapper templates
+tools/              table generators (mpmath; Unicode, CLDR locale and
+                    collation data), header check, audit, compiler
+                    wrapper templates
 ```
 
 About 35,000 lines of C and assembly and 8,800 lines of headers (both
@@ -195,8 +196,26 @@ full register and `xsave` state around `__tls_get_addr`;
 constructors in dependency order, and provides `dlopen`/`dlsym`/`dlclose`/
 `dladdr`/`dl_iterate_phdr`, `r_debug` for debuggers, and
 `_dl_find_object` for the unwinder. Requests for `libc.so.6`, `libm.so.6`,
-`libpthread.so.0`, `ld-linux-x86-64.so.2` and similar names resolve to
-lib-spfxd itself.
+`libpthread.so.0`, each architecture's glibc interpreter name and similar
+names, or any path naming the running `libc.so`, resolve to lib-spfxd
+itself. Details:
+- `dlopen` searches the calling object's `DT_RPATH`/`DT_RUNPATH`, then the
+  executable's `DT_RPATH`, `LD_LIBRARY_PATH` and the system directories.
+  `$ORIGIN` of the program comes from `/proc/self/exe` (else `AT_EXECFN`).
+- `LD_PRELOAD` objects run their constructors and destructors. The
+  executable's `DT_PREINIT_ARRAY` runs before any library initializer.
+- `IRELATIVE` relocations (ifunc, `target_clones`) work in static and
+  static-PIE programs too. In every object they are applied after its
+  other relocations, so a resolver may call through the PLT. Resolvers get
+  the psABI arguments: on AArch64 `AT_HWCAP | _IFUNC_ARG_HWCAP` and a
+  `__ifunc_arg_t`, on RISC-V `AT_HWCAP` and two null pointers (no
+  `__riscv_hwprobe` pointer is provided), none on x86-64.
+- Startup constructors run without a lock, as in glibc, so a constructor
+  may start a thread that calls `dlopen` and wait for it. `dlopen`
+  returns only after the object's initializers have finished, even when
+  another thread is running them.
+- `RTLD_NEXT` searches the caller's own lookup order, and `dlsym` on a
+  handle searches that object's dependency tree.
 
 ### Runtime CPU dispatch
 `__init_cpu` (the first thing at startup) records AVX2 and FMA, reported
@@ -222,7 +241,9 @@ with no atomics; batches move to and from per-class shared state under
 per-class locks, and locks are elided while single-threaded. Hardening:
 XOR-mangled, validated free-list links; segment magic; slot-boundary
 checks (a multiply-shift exactness test); double-free detection in the
-thread cache; aborts on invalid frees.
+thread cache; aborts on invalid frees. The allocator's own page is 4 KiB,
+but `madvise`, `munmap` and `mremap` follow the kernel's page size
+(`AT_PAGESZ`), so it also works on 16 KiB and 64 KiB AArch64 kernels.
 
 ### stdio
 Four function pointers per stream (read/write/seek/close) serve file
@@ -233,7 +254,15 @@ digit-pair table and floating point **exactly**: `%e %f %g %a` produce
 correctly rounded output at any precision, in every rounding mode,
 including `long double`. scanf implements every ISO conversion,
 positional arguments, `%m` allocation and wide conversions, and follows
-C11 7.21.6.2p9 for numeral prefixes.
+C11 7.21.6.2p9 for numeral prefixes. The wide functions (`fwprintf`,
+`swprintf`, `fwscanf`, …) run the same engines in a wide mode that counts
+wide characters for the result, `%n`, field widths and precisions (a
+multi-byte thousands separator counts as one), and scans `%c`/`%s`/`%[`
+by whole characters. `fflush(NULL)` also gives back the read-ahead of
+seekable input streams, as POSIX specifies (glibc flushes only output).
+A `fmemopen` stream opened for writing only keeps the last byte of the
+buffer for the terminating null byte, so the buffer stays a string even
+when output is truncated; update streams use the whole buffer.
 
 ### Numeric conversion
 `strtod`/`strtof`/`strtold` are correctly rounded in every rounding mode.
@@ -278,7 +307,9 @@ an in-place introsort with ninther pivots and heapsort protection
   and are otherwise computed exactly in software (256-bit integer
   arithmetic); `fmal` is always exact in software, in both `long double`
   formats. `<complex.h>` follows Kahan's branch-cut
-  formulas. `<fenv.h>` drives both SSE (MXCSR) and x87 state.
+  formulas. `<fenv.h>` drives both SSE (MXCSR) and x87 state;
+  `FE_ALL_EXCEPT` covers the five ISO exceptions (0x3d on x86-64), so the
+  denormal-operand flag is neither reported nor unmasked.
   `math_errhandling` is `MATH_ERRNO | MATH_ERREXCEPT`.
 
 ### Threads
@@ -315,13 +346,80 @@ Every mutex protocol is implemented:
   the base priority. Locking returns `EINVAL` when a real-time caller's
   priority exceeds the ceiling.
 
+Other details:
+- `PTHREAD_EXPLICIT_SCHED` is honoured: the new thread waits until its
+  creator has applied the attribute's policy and priority, and if the
+  kernel refuses them `pthread_create` fails (`EPERM`/`EINVAL`) without
+  the thread ever running.
+- Timed waits treat an absolute deadline before 1970 as already passed
+  (`ETIMEDOUT`; `clock_nanosleep` returns 0, `mq_timed*` complete if they
+  can without blocking).
+- Unlock, post, signal and broadcast never touch the object after
+  releasing it, and `pthread_cond_destroy` waits for woken waiters to
+  leave, so an object may be destroyed and freed as soon as the call that
+  hands it over returns.
+- `sem_t` keeps a "waited" flag in bit 31 of its value word; process-shared
+  and named semaphores are therefore not compatible with programs built
+  against releases before this change.
+- A thread's own `pthread_cancel(pthread_self())` acts at the next
+  cancellation point even in a single-threaded process. `sigtimedwait` and
+  `sigwaitinfo` return `EINTR` when a caught signal interrupts them.
+- A non-robust PI mutex handed over by an exiting owner is simply owned
+  by the waiter that receives it (no `EOWNERDEAD`, which is for robust
+  mutexes); one whose owner is gone without waiters stays locked, and
+  timed lockers time out.
+
 ### Locales, wide characters, iconv
-- **Locales.** The C/POSIX locale, plus a UTF-8 variant of it for
-  `LC_CTYPE` (any name ending in `.UTF-8`/`.utf8`). Other categories behave
-  as in the C locale.
+- **Locales.** Besides C/POSIX and C.UTF-8, twenty named locales are built
+  in, generated from Unicode CLDR 49: `cs_CZ da_DK de_DE en_GB en_US
+  es_ES fi_FI fr_FR it_IT ja_JP ko_KR nb_NO nl_NL pl_PL pt_BR pt_PT ru_RU
+  sv_SE tr_TR zh_CN`. A name is `lang_TERRITORY`, optionally followed by
+  `.UTF-8` or `.utf8`; every locale uses UTF-8. No files are read at run
+  time, so `setlocale` cannot fail for an environment reason. Every
+  category is implemented:
+  - `LC_NUMERIC`: the radix character in `printf` (`%f %e %g %a`),
+    `scanf`, `strtod` and `wcstod`; thousands grouping for the `'` flag
+    (`%'d %'i %'u` and the integer part of `%'f %'g`, as POSIX specifies;
+    precision and padding zeros are not grouped).
+  - `LC_TIME`: day, month and AM/PM names and the `%c %x %X %r` formats in
+    `strftime` and `strptime`. Month names come in the form used inside
+    dates (`%B`, `MON_n`, genitive in e.g. Russian and Polish) and the
+    stand-alone form (`%OB`, `ALTMON_n`, POSIX.1-2024). `strptime` matches
+    names without regard to case (by Unicode character), accepts the
+    English names too (as glibc does), and treats the no-break spaces in
+    CLDR formats as white space. `%^` upper-cases by Unicode character.
+  - `LC_MONETARY`: `localeconv`, `nl_langinfo(CRNCYSTR)` and `strfmon`,
+    with all sign and symbol positions of POSIX.
+  - `LC_COLLATE`: `strcoll`, `strxfrm`, `wcscoll` and `wcsxfrm` (and
+    their `_l` forms) implement the Unicode Collation Algorithm (UTS #10)
+    with the CLDR root order (UCA 18.0.0) and each language's CLDR
+    tailoring: contractions (Czech *ch*, Danish and Norwegian *aa*),
+    Japanese prefix contexts (length and iteration marks), script
+    reordering (Cyrillic first for Russian, Hangul first for Korean, Han
+    first for Chinese), Chinese pinyin order and Danish upper-case first. Comparison goes through
+    primary, secondary and tertiary levels, then NFD code points, so only
+    canonically equivalent strings compare equal. `strxfrm` keys never
+    contain a NUL byte. The tables take about 1 MB of the library.
+  - `LC_CTYPE`: UTF-8 everywhere except plain C; Turkish casing in
+    `tr_TR` (`towupper('i')` is U+0130, `towlower('I')` is U+0131, and
+    `toupper`/`tolower` leave `i`/`I` alone, as in glibc).
+  - `LC_MESSAGES`: `YESEXPR`/`NOEXPR` (and `YESSTR`/`NOSTR`) in the
+    language; message texts (`strerror`, …) stay English.
+
+  The generators (`tools/gen-locales.py` through Python's Babel;
+  `tools/gen-collation.py` with the model in `tools/collation/`) are
+  checked before they write anything: the collation model sorts CLDR's
+  UCA conformance test (210,186 strings) without an error, agreed with
+  ICU (CLDR 44) on 20,000 random word pairs per language except for a
+  pinyin change between CLDR 44 and 49, and the C collator reproduces
+  the model's sort keys for 8,400 random strings.
 - **Wide characters.** Multibyte conversion is strict RFC 3629 UTF-8.
   Wide-character classification and case mapping use Unicode tables
-  generated by `tools/gen-unicode.py`.
+  generated by `tools/gen-unicode.py` from `UnicodeData.txt` (simple case
+  mappings). Every upper- or lower-case character is `iswalpha` (e.g. the
+  circled letters), U+001C..U+001F are not spaces, and `wcwidth` is -1 for
+  every code point `iswprint` rejects (unassigned, surrogates,
+  noncharacters).
 - **iconv.** Converts between UTF-8, UTF-16, UTF-32 (with and without
   BOM), UCS-2/UCS-4, ASCII, ISO-8859-1 to -16, Windows-1250 to -1258,
   KOI8-R/U, CP437/850/866 and MacRoman. It supports `//TRANSLIT` and
@@ -331,8 +429,14 @@ Every mutex protocol is implemented:
 TZif v1–v4 files (including leap-second "right/" zones and the POSIX footer
 rule) and POSIX TZ strings. Time zone names are tried as zoneinfo files
 first, then as POSIX strings (the same order as glibc), and instants before
-a zone's first transition use its time type 0 (LMT). `strftime`/`strptime`
-implement all POSIX and common GNU conversions.
+a zone's first transition use its time type 0 (LMT); `mktime` is exact in
+leap-second zones, `tm_sec` 60 included. `strftime`/`strptime` implement all
+POSIX and common GNU conversions, including the POSIX `+` flag (a sign on
+years wider than four digits; with a width, `%F` pads its year part), and
+saturate impossible field widths. `getdate` fills fields its template
+leaves out by the XSI rules from the current local time (a weekday alone
+is the next such day, a time alone the next such hour, a month alone the
+next such month on its first day).
 
 ### Regular expressions, glob, wordexp
 - **Regular expressions.** POSIX BRE/ERE (with the GNU `\+ \? \|` and word
@@ -341,8 +445,23 @@ implement all POSIX and common GNU conversions.
   leftmost-longest semantics. With back-references a bounded backtracking
   engine is used, which reports `REG_ESPACE` instead of running
   exponentially.
-- **wordexp.** Implements tilde, parameter and arithmetic expansion, field
-  splitting and globbing; command substitution runs `/bin/sh`.
+- **fnmatch/glob.** In UTF-8 locales patterns match characters, not
+  bytes (`?`, bracket expressions, ranges, classes, `FNM_CASEFOLD`); an
+  undecodable byte is one character that matches itself.
+- **wordexp.** Every expansion is done in process, following POSIX
+  (tilde, parameter expansion with all the POSIX `${...}` forms, signed
+  `long` arithmetic with every POSIX operator and assignment, field
+  splitting with the IFS white-space rules, pathname expansion with
+  `glob`, quote removal). A shell is used only to run the text of a
+  command substitution (`/bin/sh -c`); with `WRDE_NOCMD` the whole string
+  is parsed first and any command substitution, even one that would not
+  be expanded, gives `WRDE_CMDSUB`, so nothing is ever forked. Values are
+  never re-parsed: a variable named in `$((...))` must hold an integer
+  constant, so bash's recursive evaluation of values (`x='a[$(cmd)]'`)
+  cannot run anything. POSIX.1-2024 dollar-single-quotes (`$'…'`) are
+  decoded as quoting. `WRDE_NOCMD` also refuses bash's command-capable
+  spellings (`<(`, `$[`, `$'…'` inside `"${x:-…}"` or `$((…))`, `${x@P}`,
+  `${!x}`, …) in case the words later reach bash.
 
 ### Networking
 A stub resolver reads `/etc/resolv.conf` (search, ndots, timeout,
@@ -351,6 +470,11 @@ to TCP on truncation, and matches answers by id, question and source.
 `/etc/hosts`, `/etc/services`, `/etc/protocols` and `/etc/networks` are
 read directly. `getaddrinfo` orders results by RFC 6724 rules.
 `getnameinfo`, `gethostbyname*`, `if_nameindex` and `inet_*` are included.
+`NI_NOFQDN` shortens only names in the local domain (the host name's
+domain, else the resolv.conf domain or first search entry), and undefined
+`NI_` flags give `EAI_BADFLAGS`. With `ai_socktype` 0, `IPPROTO_SCTP` and
+`IPPROTO_UDPLITE` give one entry of that protocol. A name with addresses
+of the other family only sets `h_errno` to `NO_DATA`.
 
 ---
 
@@ -361,15 +485,15 @@ and dynamic:
 
 | Suite | What it checks |
 |---|---|
-| `tests/unit/*.c` (21 programs) | self-checking tests per subsystem: strings (including a fuzzer that covers every alignment, page-boundary cases with a `PROT_NONE` guard page, and multi-page operands), ctype, stdlib, stdio, scanf, malloc (hardening included), threads, mutex protocols (robust: owner death by thread exit, detached exit, process death, while others wait, inside `pthread_cond_wait`; priority inheritance; priority ceilings), signals, processes, file systems, time, locale, setjmp, fenv, startup, stack protector, network, IPC |
+| `tests/unit/*.c` (32 programs) | self-checking tests per subsystem: strings (including a fuzzer that covers every alignment, page-boundary cases with a `PROT_NONE` guard page, and multi-page operands), ctype, stdlib, stdio, scanf, malloc (hardening included), threads, mutex protocols (robust: owner death by thread exit, detached exit, process death, while others wait, inside `pthread_cond_wait`; priority inheritance; priority ceilings), signals, processes, file systems, time, locale, named locales (locale data, `printf`/`scanf`/`strtod` radix and grouping, `strftime`/`strptime` round trips in all 21 locales, `strfmon`, Turkish casing, collation orders of 19 word lists produced by ICU), setjmp, fenv, startup, stack protector, network, IPC, wordexp; and nine `audit_*.c` programs with a regression check for every bug fixed after the bug-hunt audit (see below) |
 | baseline-CPU runs | the string tests again with `LIBSPFXD_CPU=baseline`, so the SSE2 paths stay covered on AVX2 machines |
 | `tests/oracle/*.c` (11 programs) | built with the host compiler and C library and with lib-spfxd; outputs must be **byte-identical**: printf, strtod (plus 400,000 generated inputs aimed at the fast paths), math special cases (errno and exception flags included), the exactly specified `long double` functions (`fmal`, `sqrtl`, `rintl`, `fmodl`, `remquol`, … on random bit patterns in all four rounding modes), time zones (20 zones, 1900–2100), regex, iconv, netdb, strfmon, wordexp |
 | `tests/dynamic/` | shared-library dependency chains, `dlopen`/`dlsym`/`dlclose`, dynamic TLS, constructors and destructors; built twice, with traditional TLS and with TLS descriptors, and an assembly check that the descriptor resolvers (static, dynamic fast path, dynamic first-access path) preserve every general and vector register they must |
 | `tests/math/ulp_check.py` | mpmath-verified accuracy of libm (86 function/range cases; the `long double` format is taken from the build) |
 | `tests/math/judge.py` | correct rounding of `exp exp2 log log2 log10 pow atan` in all four rounding modes (mpmath) |
 
-x86-64 and AArch64 each run 72 test programs/cases, including the
-dynamic-loading test once per TLS dialect. RISC-V 64 runs 71, because it
+x86-64 and AArch64 each run 94 test programs/cases, including the
+dynamic-loading test once per TLS dialect. RISC-V 64 runs 93, because it
 has only the traditional TLS dialect. All three currently pass every case;
 AArch64 and RISC-V run under qemu user-mode emulation (see their port
 sections).
@@ -385,6 +509,21 @@ because of its run time):
   Every libm optimization was checked bit for bit against the dump of the
   previous accurate implementation, with differences judged by mpmath.
   Those differences were all fixes of previously wrong subnormal results.
+
+### Bug-hunt audit
+
+A multi-agent audit read every subsystem through eighteen lenses (one per
+area, plus overflow, errno, concurrency and boundary lenses) and wrote a
+reproducer for each suspected bug, which an independent verifier then
+tried to refute. 137 reports survived (about 100 distinct bugs, from a
+`%.Nls` over-read and a `setvbuf` size overflow to IRELATIVE relocations
+in static programs, a `pthread_cond_destroy` use-after-free and
+`WRDE_NOCMD` bypasses); 12 were refuted. Every bug was fixed with a
+regression check in `tests/unit/audit_*.c` that fails before its fix. A
+second, adversarial review of the fixes found 17 regressions or
+incomplete fixes (for example multi-byte thousands separators counted
+as bytes in `swprintf`, and a deadlock between the thread-exit and
+`set*id` signal masks); those were fixed the same way.
 
 Where the oracle comparison excludes something, it is documented in the
 test itself. One example is glibc's `%#g` of 999999.5, which glibc gets
@@ -616,10 +755,12 @@ documented error.
 | Area | Behaviour |
 |---|---|
 | Message catalogs | `catopen` always fails with `ENOENT`; `catgets` returns the default string. |
-| Locales | Only C/POSIX and the UTF-8 `LC_CTYPE` variant. Other locale names are rejected by `setlocale`. `LC_COLLATE`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME` and `LC_MESSAGES` always behave as in the C locale. Wide-character classification is Unicode in every locale. |
+| Locales | The twenty built-in CLDR locales plus C/POSIX and C.UTF-8 (see [Locales](#locales-wide-characters-iconv)); other names, codesets other than UTF-8 and `@modifier`s are rejected by `setlocale`/`newlocale` (`ENOENT`). Locale data follows CLDR 49, so it differs in places from glibc's (e.g. `de_DE` uses `PM`, Japanese puts the minus sign before the currency symbol). No eras or alternative digits (`%E*`/`%O*` other than `%OB`/`%Ob` behave as without the modifier). Collation has no backwards-secondary ordering (no supported locale uses it in CLDR). The radix character of every supported locale is a single byte; `printf` field widths count bytes, so a multi-byte thousands separator (U+202F in `fr_FR`) widens the output (the wide functions count it as one character). `%'x` is not grouped (POSIX groups only decimal conversions; glibc groups it). Message catalogs and `strerror` texts are English only. |
 | iconv | No multi-byte East Asian encodings (Shift_JIS, EUC-*, GB*, Big5): `iconv_open` fails with `EINVAL`. BOM-less UTF-16/32 input is read in host byte order. |
 | Mutexes | `PTHREAD_PRIO_PROTECT` raises the priority only of threads with a real-time policy (`SCHED_FIFO`/`SCHED_RR`); other policies have no static priority to raise. Under qemu-user, robust mutexes survive thread exit but not the death of a whole process (the emulator does not support `set_robust_list`). `PTHREAD_SCOPE_PROCESS`: `ENOTSUP`. |
-| Dynamic linking | `dlclose` never unmaps a library (constructors' state stays valid). `dlopen` in statically linked programs fails with a `dlerror` message. |
+| Dynamic linking | `dlclose` never unmaps a library (constructors' state stays valid). `dlopen` in statically linked programs fails with a `dlerror` message. A library initializer run by `dlopen` that waits for another thread which itself calls `dlopen` deadlocks (as with glibc). |
+| wordexp | Follows POSIX where glibc does not (the header of `src/misc/wordexp.c` lists each case): full POSIX arithmetic (glibc lacks comparisons, shifts, `?:`, variable names and assignments); unquoted expansion results are globbed; `${x?}` fails with `WRDE_BADVAL`; `WRDE_UNDEF` spares `${x:-w}` and the other default forms; `"$x"` with `x` empty is one empty field; `"$@"` with no arguments is no field and `"$*"` joins with the first IFS character; tilde expansion only at the start of a word; `$'…'` is decoded; `${x%p}` and the other pattern forms read `x` before expanding `p`; unquoted `$@` splits each argument on its own; on `WRDE_NOSPACE` the words already expanded are dropped; `$?` `$-` `$!` expand to `0`, empty and unset (glibc leaves them as text). `$0`, `$1`… and `$#` are the program's own arguments, as in glibc. The end of a `$(...)` is found by parenthesis counting, so a `case` pattern inside one needs its optional `(`. IFS characters are single bytes. |
+| stdio | `fflush(NULL)` syncs seekable input streams (POSIX), which costs an `lseek` and a re-read of the buffer per call for programs that read a file while calling `fflush(NULL)` often. `setvbuf` with a size hint above `SIZE_MAX - 8` fails and keeps the old buffer. Short `%c`/`%lc` fields are an input failure (glibc accepts them). In the C locale `swprintf` cannot format wide characters above 0xFF (`EILSEQ`). |
 | aio | Each request runs on its own thread. Requests on one descriptor may complete in any order, as POSIX allows. In-progress requests cannot be cancelled (`AIO_NOTCANCELED`). |
 | getaddrinfo | Returns no `SOCK_RAW` entries. Numeric ports above 65535 are rejected. |
 | scanf | Follows ISO C for numeral prefixes: `"1.5e"` is a matching failure (glibc accepts it). |
@@ -627,6 +768,7 @@ documented error.
 | qsort | Merge sort (stable in practice) with a temporary buffer; in-place introsort when the buffer cannot be allocated. Stability is not guaranteed by the interface. |
 | utmpx | Uses the system's record layout with 32-bit times (as the files on disk are written). |
 | long double libm | `erfl`, `erfcl`, `lgammal`, `tgammal` and the Bessel functions are computed in double precision (both formats). On AArch64 and RISC-V, binary128 arithmetic is software-emulated and slow. |
+| Bessel `jn` | Returns a correctly signed zero with `ERANGE` whenever a bound proves the result underflows. For x within about 3e-5·n of n with n in the billions it is correct but takes minutes (a backward recurrence of up to 2^31 steps). |
 | Architectures | x86-64, AArch64 and RISC-V 64 Linux only. macOS (including Apple Silicon) cannot be targeted: see [AArch64 port](#aarch64-arm64-port). The AArch64 string routines use NEON only (no SVE variants). The RISC-V string routines are portable C (no RVV). Both non-x86 ports were tested under qemu-user, not on real hardware. |
 | Accuracy limits | Bessel functions and `lgamma` for negative arguments lose relative accuracy close to their zeros. |
 | Rounding modes | The Ziv-path functions are correctly rounded in all modes. Other libm functions are designed for round-to-nearest; in directed modes they stay within about one ulp. |
@@ -654,8 +796,8 @@ documented error.
 | Accurate libm with fenv | Double-double kernels; correctly rounded fast paths; full `<fenv.h>`. |
 | setjmp, signals | Yes, including `sigsetjmp`/`siglongjmp` and `ucontext`. |
 | pthreads with TLS, atomics | Yes: static and dynamic TLS, `<stdatomic.h>`, C11 threads. |
-| Locales / UTF-8, wide characters | C/POSIX and UTF-8 `LC_CTYPE`; Unicode classification tables. |
-| Automated tests (host libc only as oracle) | `make check`: 72/72 on x86-64; `make ARCH=aarch64 check`: 72/72 and `make ARCH=riscv64 check`: 71/71 under qemu. |
+| Locales / UTF-8, wide characters | Twenty CLDR locales with every category, Unicode Collation Algorithm with CLDR tailorings; Unicode classification tables. |
+| Automated tests (host libc only as oracle) | `make check`: 94/94 on x86-64; `make ARCH=aarch64 check`: 94/94 and `make ARCH=riscv64 check`: 93/93 under qemu. |
 | Benchmarks | `make bench`; results above. |
 | Audit with nm/readelf/objdump/ldd | `make audit`, `make ARCH=aarch64 audit` and `make ARCH=riscv64 audit`: 35/35 checks pass for each. |
 | Warnings fixed | The audit's full rebuild has no warnings. |
@@ -665,4 +807,7 @@ documented error.
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+MIT; see [LICENSE](LICENSE). The tables generated from Unicode data
+(`src/locale/coll_data.c`, `src/locale/locale_data.c`,
+`src/ctype/unicode_data.c`) are under the Unicode License v3; see
+[LICENSE-UNICODE](LICENSE-UNICODE).

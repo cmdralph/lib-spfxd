@@ -106,6 +106,8 @@ wchar_t *wcpncpy(wchar_t *__restrict, const wchar_t *__restrict, size_t);
 int wcscasecmp(const wchar_t *, const wchar_t *);
 int wcsncasecmp(const wchar_t *, const wchar_t *, size_t);
 FILE *open_wmemstream(wchar_t **, size_t *);
+int wcscoll_l(const wchar_t *, const wchar_t *, locale_t);
+size_t wcsxfrm_l(wchar_t *__restrict, const wchar_t *__restrict, size_t, locale_t);
 #endif
 #if defined(__SPFXD_XSI)
 int wcwidth(wchar_t);

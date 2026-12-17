@@ -197,7 +197,11 @@ double nan(const char *s)
 double fdim(double x, double y)
 {
 	if (__builtin_isnan(x) || __builtin_isnan(y)) return x + y;
-	return x > y ? x - y : 0.0;
+	if (!(x > y)) return 0.0;
+	/* an infinite difference of finite operands is an overflow */
+	double r = x - y;
+	if (__builtin_isinf(r) && !__builtin_isinf(x) && !__builtin_isinf(y)) errno = ERANGE;
+	return r;
 }
 
 double fmax(double x, double y)
@@ -386,7 +390,10 @@ float nanf(const char *s)
 float fdimf(float x, float y)
 {
 	if (__builtin_isnan(x) || __builtin_isnan(y)) return x + y;
-	return x > y ? x - y : 0.0f;
+	if (!(x > y)) return 0.0f;
+	float r = x - y;
+	if (__builtin_isinf(r) && !__builtin_isinf(x) && !__builtin_isinf(y)) errno = ERANGE;
+	return r;
 }
 
 float fmaxf(float x, float y)

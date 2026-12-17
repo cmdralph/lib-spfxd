@@ -9,7 +9,7 @@
  *   CHAR c   ANY   ANYNL   SET i      consume one character
  *   BOL EOL WORDB NWORDB WBEG WEND     zero-width assertions
  *   SAVE k   SPLIT x,y   JMP x         control (SPLIT prefers x)
- *   MARK k   CHKPROG k                 empty-loop guard (backtracking)
+ *   MARK k   CHKPROG k,y  CHKNUL k,y   empty-iteration guards (y: exit)
  *   BREF n   MATCH
  *
  * Matching semantics: the leftmost match is reported, and among matches
@@ -98,7 +98,7 @@ static int set_match(const struct cset *s, int c)
 
 enum {
 	I_CHAR, I_ANY, I_ANYNL, I_SET, I_BOL, I_EOL, I_WORDB, I_NWORDB, I_WBEG, I_WEND,
-	I_SAVE, I_SPLIT, I_JMP, I_MARK, I_CHKPROG, I_BREF, I_MATCH,
+	I_SAVE, I_SPLIT, I_JMP, I_MARK, I_CHKPROG, I_CHKNUL, I_BREF, I_MATCH,
 };
 
 struct inst {
@@ -232,6 +232,12 @@ static int bracket_char(struct parser *ps, int *is_equiv)
 	if (ps->s[0] == '[' && (ps->s[1] == '.' || ps->s[1] == '=')) {
 		unsigned char kind = ps->s[1];
 		ps->s += 2;
+		if (!*ps->s) {
+			/* never step over the terminator: the bytes beyond it are
+			 * not part of the pattern */
+			ps->err = REG_EBRACK;
+			return -1;
+		}
 		int c = pat_char(ps, &len);
 		ps->s += len;
 		if (ps->s[0] != kind || ps->s[1] != ']') {
@@ -581,14 +587,31 @@ static int at_alt_end(struct parser *ps)
 	return s[0] == '\\' && (s[1] == '|' || (s[1] == ')' && ps->depth > 0));
 }
 
+/* Append r to the chain of `type` nodes headed by *head whose last node
+ * is *tail.  Chains are built right-deep, (a (b (c d))), so that compile()
+ * and nullable() can walk them with a loop instead of recursing once per
+ * element: a long pattern must not exhaust the stack. */
+static int chain_add(struct parser *ps, int type, int *head, int *tail, int r)
+{
+	if (*head < 0) {
+		*head = r;
+		return 0;
+	}
+	int last = *tail < 0 ? *head : ps->nodes[*tail].r;
+	int n = bin_node(ps, type, last, r);
+	if (n < 0) return -1;
+	if (*tail < 0) *head = n;
+	else ps->nodes[*tail].r = n;
+	*tail = n;
+	return 0;
+}
+
 static int parse_cat(struct parser *ps)
 {
-	int n = -1, first = 1;
+	int n = -1, tail = -1, first = 1;
 	while (!at_alt_end(ps)) {
 		int a = parse_rep(ps, first);
-		if (a < 0) return -1;
-		n = n < 0 ? a : bin_node(ps, N_CAT, n, a);
-		if (n < 0) return -1;
+		if (a < 0 || chain_add(ps, N_CAT, &n, &tail, a) < 0) return -1;
 		first = 0;
 	}
 	return n < 0 ? new_node(ps, N_EMPTY) : n;
@@ -596,16 +619,14 @@ static int parse_cat(struct parser *ps)
 
 static int parse_alt(struct parser *ps)
 {
-	int n = parse_cat(ps);
+	int n = parse_cat(ps), tail = -1;
 	if (n < 0) return -1;
 	for (;;) {
 		if (ps->ere && *ps->s == '|') ps->s++;
 		else if (!ps->ere && ps->s[0] == '\\' && ps->s[1] == '|') ps->s += 2;
 		else break;
 		int m = parse_cat(ps);
-		if (m < 0) return -1;
-		n = bin_node(ps, N_ALT, n, m);
-		if (n < 0) return -1;
+		if (m < 0 || chain_add(ps, N_ALT, &n, &tail, m) < 0) return -1;
 	}
 	return n;
 }
@@ -628,14 +649,25 @@ static int emit(struct prog *p, int op, int x, int y)
 
 static int nullable(struct parser *ps, int n)
 {
-	struct node *nd = &ps->nodes[n];
-	switch (nd->type) {
-	case N_CHAR: case N_ANY: case N_SET: return 0;
-	case N_CAT: return nullable(ps, nd->l) && nullable(ps, nd->r);
-	case N_ALT: return nullable(ps, nd->l) || nullable(ps, nd->r);
-	case N_GROUP: return nullable(ps, nd->l);
-	case N_REP: return nd->min == 0 || nullable(ps, nd->l);
-	default: return 1;
+	for (;;) {
+		struct node *nd = &ps->nodes[n];
+		switch (nd->type) {
+		case N_CHAR: case N_ANY: case N_SET: return 0;
+		case N_CAT:          /* right-deep chains: loop along r */
+			if (!nullable(ps, nd->l)) return 0;
+			n = nd->r;
+			continue;
+		case N_ALT:
+			if (nullable(ps, nd->l)) return 1;
+			n = nd->r;
+			continue;
+		case N_GROUP: n = nd->l; continue;
+		case N_REP:
+			if (!nd->min) return 1;
+			n = nd->l;
+			continue;
+		default: return 1;
+		}
 	}
 }
 
@@ -662,58 +694,90 @@ static int compile(struct parser *ps, int n)
 		if (compile(ps, child) < 0) return -1;
 		return emit(p, I_SAVE, 2 * g + 1, 0) < 0 ? -1 : 0;
 	}
-	case N_CAT: {
-		int l = nd->l, r = nd->r;
-		if (compile(ps, l) < 0) return -1;
-		return compile(ps, r);
-	}
+	case N_CAT:
+		/* the chain is right-deep: loop along it, recursing only into
+		 * the elements */
+		while (ps->nodes[n].type == N_CAT) {
+			if (compile(ps, ps->nodes[n].l) < 0) return -1;
+			n = ps->nodes[n].r;
+		}
+		return compile(ps, n);
 	case N_ALT: {
-		int l = nd->l, r = nd->r;
-		a = emit(p, I_SPLIT, 0, 0);
-		if (a < 0) return -1;
-		p->code[a].x = (int)p->n;
-		if (compile(ps, l) < 0) return -1;
-		b = emit(p, I_JMP, 0, 0);
-		if (b < 0) return -1;
-		p->code[a].y = (int)p->n;
-		if (compile(ps, r) < 0) return -1;
-		p->code[b].x = (int)p->n;
+		/* SPLIT l1, next; l1: ... JMP out; next: SPLIT l2, ...; last.
+		 * The JMPs to `out` are linked through their x until known. */
+		int chain = -1;
+		while (ps->nodes[n].type == N_ALT) {
+			int l = ps->nodes[n].l;
+			a = emit(p, I_SPLIT, 0, 0);
+			if (a < 0) return -1;
+			p->code[a].x = (int)p->n;
+			if (compile(ps, l) < 0) return -1;
+			b = emit(p, I_JMP, chain, 0);
+			if (b < 0) return -1;
+			chain = b;
+			p->code[a].y = (int)p->n;
+			n = ps->nodes[n].r;
+		}
+		if (compile(ps, n) < 0) return -1;
+		while (chain >= 0) {
+			int next = p->code[chain].x;
+			p->code[chain].x = (int)p->n;
+			chain = next;
+		}
 		return 0;
 	}
 	case N_REP: {
 		int child = nd->l, min = nd->min, max = nd->max;
-		int nul = nullable(ps, child);
 		for (int i = 0; i < min; i++)
 			if (compile(ps, child) < 0) return -1;
-		if (max == -1) {
-			/* L: SPLIT body, out; body: [MARK] child [CHKPROG] JMP L */
-			int k = nul ? (int)p->nmarks++ : -1;
+		/* Optional iterations of a nullable child are guarded: MARK k
+		 * records where an iteration starts and CHKPROG k (whose y is
+		 * the end of the repetition) catches one that consumed nothing,
+		 * so an empty iteration never overwrites the subexpressions of
+		 * an earlier one.  XBD 9.3.6 lets a repeated subexpression match
+		 * the null string only when that is the only match or needed
+		 * for the minimum count.  With min == 0 an empty first
+		 * iteration is such a match: MARK k+1 records where the
+		 * repetition began and CHKNUL leaves the repetition through y,
+		 * keeping that iteration.  Any other empty iteration is dropped
+		 * by the Pike VM (leaving through y matches the same text as
+		 * not iterating) and penalised by the backtracker, where a
+		 * back-reference may need it to match at all. */
+		int k = -1, fix = -1;   /* fix: instructions whose y is `out`, linked through y */
+		if (max != min && nullable(ps, child)) {
+			k = (int)p->nmarks;
+			p->nmarks += min ? 1 : 2;
+			if (!min && emit(p, I_MARK, k + 1, 0) < 0) return -1;
+		}
+		int iters = max == -1 ? 1 : max - min;
+		for (int i = 0; i < iters; i++) {
+			/* L: SPLIT body, out; body: [MARK] child [CHKPROG]
+			 * then JMP L when unbounded, else the next optional copy */
 			int L = emit(p, I_SPLIT, 0, 0);
 			if (L < 0) return -1;
-			p->code[L].x = (int)p->n;
+			p->code[L].x = L + 1;
+			if (max != -1) {
+				p->code[L].y = fix;
+				fix = L;
+			}
 			if (k >= 0 && emit(p, I_MARK, k, 0) < 0) return -1;
 			if (compile(ps, child) < 0) return -1;
-			if (k >= 0 && emit(p, I_CHKPROG, k, 0) < 0) return -1;
-			if (emit(p, I_JMP, L, 0) < 0) return -1;
-			p->code[L].y = (int)p->n;
-			return 0;
-		}
-		/* (max - min) nested optional copies */
-		int opt = max - min;
-		int *splits = opt ? malloc((size_t)opt * sizeof *splits) : 0;
-		if (opt && !splits) return -1;
-		for (int i = 0; i < opt; i++) {
-			splits[i] = emit(p, I_SPLIT, 0, 0);
-			if (splits[i] < 0 || compile(ps, child) < 0) {
-				free(splits);
-				return -1;
+			if (k >= 0) {
+				int c = emit(p, min ? I_CHKPROG : I_CHKNUL, k, fix);
+				if (c < 0) return -1;
+				fix = c;
+			}
+			if (max == -1) {
+				if (emit(p, I_JMP, L, 0) < 0) return -1;
+				p->code[L].y = fix;
+				fix = L;
 			}
 		}
-		for (int i = 0; i < opt; i++) {
-			p->code[splits[i]].x = splits[i] + 1;
-			p->code[splits[i]].y = (int)p->n;
+		while (fix >= 0) {
+			int next = p->code[fix].y;
+			p->code[fix].y = (int)p->n;
+			fix = next;
 		}
-		free(splits);
 		return 0;
 	}
 	}
@@ -820,6 +884,21 @@ bad:
 	return BAD_BYTE + sj->s[i];
 }
 
+/* The character before the search range (for assertions at its start),
+ * or -1 if there is none. */
+static int prev_char(const struct subject *sj)
+{
+	if (!sj->start) return -1;
+	/* step back over UTF-8 continuation bytes */
+	size_t k = sj->start - 1;
+	if (sj->utf8)
+		while (k > 0 && sj->start - k < 4 && (sj->s[k] & 0xc0) == 0x80) k--;
+	int len;
+	struct subject tmp = *sj;
+	tmp.end = sj->start;
+	return char_at(&tmp, k, &len);
+}
+
 static int is_word(int c)
 {
 	return c == '_' || (c >= 0 && c < BAD_BYTE && iswalnum((wint_t)c));
@@ -873,18 +952,26 @@ struct tlist {
 struct vm {
 	const struct prog *p;
 	const struct subject *sj;
-	size_t ncap;
+	size_t ncap;                     /* capture slots per thread */
+	size_t mbase;                    /* index in cur of mark slot 0 (== ncap) */
 	unsigned *mark;                  /* generation stamp per instruction */
 	unsigned gen;
 	size_t *stk;                     /* closure stack: pc | (undo << 63) ... */
 	regoff_t *stkval;
-	regoff_t *cur;
+	regoff_t *cur;                   /* captures, then the marks */
 };
 
 #define UNDO_FLAG ((size_t)1 << 62)
 
 /* Add the epsilon closure of pc to list l, with captures `caps`, at
- * offset i.  Higher-priority paths are added first. */
+ * offset i.  Higher-priority paths are added first.
+ *
+ * The marks live only in cur, not in the stored threads: a CHKPROG or
+ * CHKNUL compares a mark with i, and a thread is stored at a consuming
+ * instruction and resumed at a later offset, so any mark it could carry
+ * is below the offset where it would next be compared and can never be
+ * equal.  Every MARK is undone before the closure ends, so the marks
+ * are all -1 again (below any offset) when this returns. */
 static void addthread(struct vm *vm, struct tlist *l, int pc0, const regoff_t *caps, size_t i, int prev)
 {
 	const struct prog *p = vm->p;
@@ -899,9 +986,17 @@ static void addthread(struct vm *vm, struct tlist *l, int pc0, const regoff_t *c
 			continue;
 		}
 		int pc = (int)e;
+		const struct inst *in = &p->code[pc];
+		if ((in->op == I_CHKPROG || in->op == I_CHKNUL) && cur[vm->mbase + (size_t)in->x] == (regoff_t)i) {
+			/* An empty iteration (see compile()).  It is not marked as
+			 * visited: another path that reaches this guard after a
+			 * non-empty iteration must still get through. */
+			if (in->op == I_CHKNUL && cur[vm->mbase + (size_t)in->x + 1] == (regoff_t)i)
+				vm->stk[sp++] = (size_t)in->y;
+			continue;
+		}
 		if (vm->mark[pc] == vm->gen) continue;
 		vm->mark[pc] = vm->gen;
-		const struct inst *in = &p->code[pc];
 		switch (in->op) {
 		case I_JMP:
 			vm->stk[sp++] = (size_t)in->x;
@@ -911,15 +1006,18 @@ static void addthread(struct vm *vm, struct tlist *l, int pc0, const regoff_t *c
 			vm->stk[sp++] = (size_t)in->x;
 			break;
 		case I_SAVE:
-			if ((size_t)in->x < ncap) {
-				vm->stkval[sp] = cur[in->x];
-				vm->stk[sp++] = UNDO_FLAG | (size_t)in->x;
-				cur[in->x] = (regoff_t)i;
+		case I_MARK: {
+			size_t slot = in->op == I_SAVE ? (size_t)in->x : vm->mbase + (size_t)in->x;
+			if (in->op == I_MARK || slot < vm->mbase) {
+				vm->stkval[sp] = cur[slot];
+				vm->stk[sp++] = UNDO_FLAG | slot;
+				cur[slot] = (regoff_t)i;
 			}
 			vm->stk[sp++] = (size_t)pc + 1;
 			break;
-		case I_MARK:
+		}
 		case I_CHKPROG:
+		case I_CHKNUL:
 			vm->stk[sp++] = (size_t)pc + 1;
 			break;
 		case I_BOL: case I_EOL: case I_WORDB: case I_NWORDB: case I_WBEG: case I_WEND:
@@ -934,17 +1032,22 @@ static void addthread(struct vm *vm, struct tlist *l, int pc0, const regoff_t *c
 	}
 }
 
-static int pike(const struct prog *p, const struct subject *sj, size_t ncap, regoff_t *out)
+static int pike(const struct prog *p, const struct subject *sj, size_t want, regoff_t *out)
 {
-	size_t n = p->n;
+	size_t n = p->n, ncap = want, nslots = want + p->nmarks;
+	/* closure stack: every instruction is expanded at most once per
+	 * step (two pushes, or a push and an undo record), except rejected
+	 * or exiting CHKPROGs, which are reached at most once per edge */
+	size_t nstk = 5 * n + 1;
 	struct vm vm;
 	memset(&vm, 0, sizeof vm);
 	vm.p = p;
 	vm.sj = sj;
 	vm.ncap = ncap;
+	vm.mbase = want;
 	struct tlist a, b;
 	size_t bytes = 2 * n * sizeof(int) + 2 * n * ncap * sizeof(regoff_t) + n * sizeof(unsigned) +
-	               3 * n * sizeof(size_t) + 3 * n * sizeof(regoff_t) + 3 * ncap * sizeof(regoff_t);
+	               nstk * sizeof(size_t) + nstk * sizeof(regoff_t) + (nslots + 2 * ncap) * sizeof(regoff_t);
 	char *mem = malloc(bytes);
 	if (!mem) return REG_ESPACE;
 	char *m = mem;
@@ -952,30 +1055,21 @@ static int pike(const struct prog *p, const struct subject *sj, size_t ncap, reg
 	b.pc = (int *)m; m += n * sizeof(int);
 	a.caps = (regoff_t *)m; m += n * ncap * sizeof(regoff_t);
 	b.caps = (regoff_t *)m; m += n * ncap * sizeof(regoff_t);
-	vm.mark = (unsigned *)m; m += n * sizeof(unsigned);
-	vm.stk = (size_t *)m; m += 3 * n * sizeof(size_t);
-	vm.stkval = (regoff_t *)m; m += 3 * n * sizeof(regoff_t);
-	vm.cur = (regoff_t *)m; m += ncap * sizeof(regoff_t);
+	vm.stk = (size_t *)m; m += nstk * sizeof(size_t);
+	vm.stkval = (regoff_t *)m; m += nstk * sizeof(regoff_t);
+	vm.cur = (regoff_t *)m; m += nslots * sizeof(regoff_t);
 	regoff_t *seed = (regoff_t *)m; m += ncap * sizeof(regoff_t);
-	regoff_t *best = (regoff_t *)m;
+	regoff_t *best = (regoff_t *)m; m += ncap * sizeof(regoff_t);
+	vm.mark = (unsigned *)m;         /* last: the only 4-byte elements */
 	memset(vm.mark, 0, n * sizeof(unsigned));
 	for (size_t k = 0; k < ncap; k++) seed[k] = -1;
+	for (size_t k = ncap; k < nslots; k++) vm.cur[k] = -1;
 
 	struct tlist *cl = &a, *nl = &b;
 	cl->n = nl->n = 0;
 	int matched = 0;
 	regoff_t best_so = -1, best_eo = -1;
-	int prev = -1;
-	if (sj->start > 0) {
-		/* previous character for assertions: step back over UTF-8 */
-		size_t k = sj->start - 1;
-		if (sj->utf8)
-			while (k > 0 && sj->start - k < 4 && (sj->s[k] & 0xc0) == 0x80) k--;
-		int len;
-		struct subject tmp = *sj;
-		tmp.end = sj->start;
-		prev = char_at(&tmp, k, &len);
-	}
+	int prev = prev_char(sj);
 	size_t i = sj->start;
 	for (;;) {
 		vm.gen++;
@@ -1008,7 +1102,7 @@ static int pike(const struct prog *p, const struct subject *sj, size_t ncap, reg
 		prev = c;
 		i += (size_t)len;
 	}
-	if (matched) memcpy(out, best, ncap * sizeof *out);
+	if (matched) memcpy(out, best, want * sizeof *out);
 	free(mem);
 	return matched ? 0 : REG_NOMATCH;
 }
@@ -1024,26 +1118,90 @@ struct btframe {
 
 struct undo { int slot; regoff_t val; };
 
+/* The instructions from which some BREF can be reached: r[pc] = 1.  A
+ * breadth-first search over the reversed control-flow edges from every
+ * BREF.  Returns 0 when out of memory. */
+static unsigned char *bref_reach(const struct prog *p)
+{
+	size_t n = p->n;
+	size_t *first = calloc(n + 1, sizeof *first);
+	int *pred = malloc(2 * n * sizeof *pred), *q = malloc(n * sizeof *q);
+	unsigned char *r = calloc(n, 1);
+	if (!first || !pred || !q || !r) {
+		free(r);
+		r = 0;
+		goto out;
+	}
+	/* successors: x for JMP, x and y for SPLIT, pc+1 and y for CHKPROG
+	 * and CHKNUL, none for MATCH, pc+1 for everything else */
+	for (int pass = 0; pass < 2; pass++) {
+		for (size_t pc = 0; pc < n; pc++) {
+			const struct inst *in = &p->code[pc];
+			int succ[2], ns = 0;
+			switch (in->op) {
+			case I_MATCH: break;
+			case I_JMP: succ[ns++] = in->x; break;
+			case I_SPLIT: succ[ns++] = in->x; succ[ns++] = in->y; break;
+			case I_CHKPROG: case I_CHKNUL: succ[ns++] = (int)pc + 1; succ[ns++] = in->y; break;
+			default: succ[ns++] = (int)pc + 1; break;
+			}
+			for (int k = 0; k < ns; k++) {
+				if (!pass) first[succ[k]]++;
+				else pred[--first[succ[k]]] = (int)pc;
+			}
+		}
+		if (!pass)
+			for (size_t pc = 1; pc <= n; pc++) first[pc] += first[pc - 1];
+	}
+	/* first[pc] .. first[pc+1]: the predecessors of pc */
+	size_t qh = 0, qt = 0;
+	for (size_t pc = 0; pc < n; pc++)
+		if (p->code[pc].op == I_BREF) {
+			r[pc] = 1;
+			q[qt++] = (int)pc;
+		}
+	while (qh < qt) {
+		int pc = q[qh++];
+		for (size_t k = first[pc]; k < first[pc + 1]; k++)
+			if (!r[pred[k]]) {
+				r[pred[k]] = 1;
+				q[qt++] = pred[k];
+			}
+	}
+out:
+	free(first);
+	free(pred);
+	free(q);
+	return r;
+}
+
 static int backtrack(const struct prog *p, const struct subject *sj, size_t ncap_out, regoff_t *out)
 {
-	size_t ncap = 2 * (p->nsub + 1), nslots = ncap + p->nmarks;
+	/* slots: captures, marks, then the count of penalised empty
+	 * iterations on the current path */
+	size_t ncap = 2 * (p->nsub + 1), pen = ncap + p->nmarks, nslots = pen + 1;
 	regoff_t *cur = malloc(nslots * sizeof *cur);
 	regoff_t *best = malloc(ncap * sizeof *best);
 	size_t fcap = 256, ucap = 256;
 	struct btframe *fs = malloc(fcap * sizeof *fs);
 	struct undo *us = malloc(ucap * sizeof *us);
+	unsigned char *refd = calloc(p->nsub + 1, 1);   /* groups named by a BREF */
+	unsigned char *reach = bref_reach(p);
 	int ret = REG_NOMATCH;
 	unsigned long steps = 0;
-	if (!cur || !best || !fs || !us) {
+	if (!cur || !best || !fs || !us || !refd || !reach) {
 		ret = REG_ESPACE;
 		goto out;
 	}
-	int prev0 = -1;
+	for (size_t k = 0; k < p->n; k++)
+		if (p->code[k].op == I_BREF) refd[p->code[k].x] = 1;
+	int prev0 = prev_char(sj);
 	for (size_t start = sj->start; start <= sj->end;) {
 		int len0 = 1;
 		int c0 = start < sj->end ? char_at(sj, start, &len0) : -1;
-		for (size_t k = 0; k < nslots; k++) cur[k] = -1;
-		regoff_t best_eo = -1;
+		for (size_t k = 0; k < pen; k++) cur[k] = -1;
+		cur[pen] = 0;
+		regoff_t best_eo = -1, best_pen = 0;
 		size_t nf = 0, nu = 0;
 		fs[nf++] = (struct btframe){ 0, start, prev0, 0 };
 		while (nf) {
@@ -1100,18 +1258,67 @@ static int backtrack(const struct prog *p, const struct subject *sj, size_t ncap
 					continue;
 				}
 				case I_CHKPROG:
-					if (cur[ncap + (size_t)in->x] == (regoff_t)i) goto fail;   /* empty iteration */
+				case I_CHKNUL:
+					if (cur[ncap + (size_t)in->x] == (regoff_t)i) {
+						/* empty iteration (see compile()): it ends the
+						 * repetition.  Unless it is the only match of a
+						 * repetition with min 0, the path is penalised
+						 * so that one without it is preferred.  The
+						 * SPLIT before MARK k also leaves through y, at
+						 * the same offset and with no penalty, and that
+						 * path is explored too: if the iteration set no
+						 * subexpression to a new value, or (when it is
+						 * penalised) none that a back-reference reached
+						 * from y can see, this path cannot do better, so
+						 * drop it.  The undo log above MARK k's record
+						 * holds the earlier value of every slot it set. */
+						int pnl = in->op == I_CHKPROG || cur[ncap + (size_t)in->x + 1] != (regoff_t)i;
+						int seen = 0;          /* 1: a slot changed, 2: a referenced one */
+						for (size_t u = nu; u-- > 0 && us[u].slot != (int)ncap + in->x;) {
+							size_t sl = (size_t)us[u].slot;
+							if (sl < ncap && us[u].val != cur[sl]) {
+								seen = 1;
+								if (refd[sl / 2] && reach[in->y]) {
+									seen = 2;
+									break;
+								}
+							}
+						}
+						if (seen < 1 + pnl) goto fail;
+						if (pnl) {
+							if (nu == ucap) {
+								struct undo *nus = realloc(us, 2 * ucap * sizeof *us);
+								if (!nus) { ret = REG_ESPACE; goto out; }
+								us = nus;
+								ucap *= 2;
+							}
+							us[nu++] = (struct undo){ (int)pen, cur[pen] };
+							cur[pen]++;
+						}
+						pc = in->y;
+						continue;
+					}
 					pc++;
 					continue;
 				case I_BREF: {
 					regoff_t so = cur[2 * in->x], eo = cur[2 * in->x + 1];
 					if (so < 0 || eo < 0) goto fail;
 					size_t l = (size_t)(eo - so);
-					if (i + l > sj->end) goto fail;
 					if (p->icase) {
-						for (size_t k = 0; k < l; k++)
-							if (tolower(sj->s[so + (regoff_t)k]) != tolower(sj->s[i + k])) goto fail;
-					} else if (memcmp(sj->s + so, sj->s + i, l)) {
+						/* fold per character: the two spans need not
+						 * have the same encoded length */
+						size_t a = (size_t)so, e = i;
+						while (a < (size_t)eo) {
+							int la, le;
+							if (e >= sj->end) goto fail;
+							int ca = char_at(sj, a, &la), ce = char_at(sj, e, &le);
+							if (ca != ce && (ca >= BAD_BYTE || ce >= BAD_BYTE ||
+							    towlower((wint_t)ca) != towlower((wint_t)ce))) goto fail;
+							a += (size_t)la;
+							e += (size_t)le;
+						}
+						l = e - i;
+					} else if (i + l > sj->end || memcmp(sj->s + so, sj->s + i, l)) {
 						goto fail;
 					}
 					if (l) {
@@ -1126,8 +1333,9 @@ static int backtrack(const struct prog *p, const struct subject *sj, size_t ncap
 					continue;
 				}
 				case I_MATCH:
-					if ((regoff_t)i > best_eo) {
+					if ((regoff_t)i > best_eo || ((regoff_t)i == best_eo && cur[pen] < best_pen)) {
 						best_eo = (regoff_t)i;
+						best_pen = cur[pen];
 						memcpy(best, cur, ncap * sizeof *best);
 						best[0] = (regoff_t)start;
 						best[1] = (regoff_t)i;
@@ -1152,6 +1360,8 @@ out:
 	free(best);
 	free(fs);
 	free(us);
+	free(refd);
+	free(reach);
 	return ret;
 }
 

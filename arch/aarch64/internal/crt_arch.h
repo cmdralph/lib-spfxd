@@ -5,8 +5,9 @@
  * auxv (16-byte aligned) and x0 holding a finalizer the dynamic linker
  * wants registered (lib-spfxd's loader handles its own finalization, so it
  * is ignored).  The frame pointer and link register are cleared to end
- * backtraces; the original sp and the address of _DYNAMIC (0 in a static,
- * non-PIE executable) are passed to C.
+ * backtraces; the original sp and the address of _DYNAMIC are passed to C
+ * (in a static, non-PIE executable, where _DYNAMIC is undefined, the
+ * linker resolves adrp to the current page, not to 0: do not test it).
  */
 #ifndef START_EXTRA
 #define START_EXTRA ""

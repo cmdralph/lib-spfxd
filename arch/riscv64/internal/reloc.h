@@ -18,4 +18,19 @@
 #define REL_TPOFF     R_RISCV_TLS_TPREL64
 #define REL_IRELATIVE R_RISCV_IRELATIVE
 
+
+#define LDSO_GLIBC_NAME "ld-linux-riscv64-lp64d.so.1"  /* glibc's interpreter name */
+
+/* RISC-V: a resolver is called with a0 = AT_HWCAP, a1 = a pointer to a
+ * __riscv_hwprobe function or NULL (lib-spfxd provides none, so NULL: the
+ * resolver then makes the riscv_hwprobe system call itself), a2 = NULL.
+ * `auxv` is the auxiliary vector (may be 0). */
+static __inline unsigned long __ifunc_resolve(unsigned long fn, const unsigned long *auxv)
+{
+	unsigned long hwcap = 0;
+	for (; auxv && auxv[0]; auxv += 2)
+		if (auxv[0] == AT_HWCAP) hwcap = auxv[1];
+	return ((unsigned long (*)(unsigned long, void *, void *))fn)(hwcap, 0, 0);
+}
+
 #endif
